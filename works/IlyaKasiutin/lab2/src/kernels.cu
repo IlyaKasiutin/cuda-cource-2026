@@ -10,8 +10,8 @@
 
 namespace {
 
-constexpr int kBankIters = 1024;
-constexpr int kBankTiles = 1024;
+constexpr int bank_iters = 1024;
+constexpr int bank_tiles = 1024;
 
 void CheckCuda(cudaError_t status) {
   if (status == cudaSuccess) {
@@ -72,7 +72,7 @@ __global__ void GemmTiled(const float* a, const float* b, float* c, int m,
 
 __device__ float ReadRepeated(volatile float* cell) {
   float value = 0.f;
-  for (int iter = 0; iter < kBankIters; ++iter) {
+  for (int iter = 0; iter < bank_iters; ++iter) {
     value += *cell;
   }
   return value;
@@ -121,7 +121,7 @@ float TimeKernel(cudaEvent_t start, cudaEvent_t stop) {
 bool ColumnOk(const std::vector<float>& input,
               const std::vector<float>& output) {
   for (std::size_t i = 0; i < output.size(); ++i) {
-    const float expected = input[i * 32] * static_cast<float>(kBankIters);
+    const float expected = input[i * 32] * static_cast<float>(bank_iters);
     if (output[i] != expected) {
       return false;
     }
@@ -132,16 +132,67 @@ bool ColumnOk(const std::vector<float>& input,
 bool CheckBank(const float* d_input, float* d_output,
                const std::vector<float>& input, bool padded) {
   if (padded) {
-    ReadBank33<<<kBankTiles, 32>>>(d_input, d_output);
+    ReadBank33<<<bank_tiles, 32>>>(d_input, d_output);
   } else {
-    ReadBank32<<<kBankTiles, 32>>>(d_input, d_output);
+    ReadBank32<<<bank_tiles, 32>>>(d_input, d_output);
   }
   CheckCuda(cudaDeviceSynchronize());
   CheckCuda(cudaGetLastError());
-  std::vector<float> output(static_cast<std::size_t>(kBankTiles) * 32);
+  std::vector<float> output(static_cast<std::size_t>(bank_tiles) * 32);
   CheckCuda(cudaMemcpy(output.data(), d_output, output.size() * sizeof(float),
                        cudaMemcpyDeviceToHost));
   return ColumnOk(input, output);
+}
+
+std::vector<float> FillBankInput() {
+  std::vector<float> input(static_cast<std::size_t>(bank_tiles) * 32 * 32);
+  for (std::size_t i = 0; i < input.size(); ++i) {
+    input[i] = static_cast<float>(static_cast<int>(i % 32));
+  }
+  return input;
+}
+
+void PrepareBank(const std::vector<float>& input, float** d_input,
+                 float** d_output) {
+  CheckCuda(cudaMalloc(d_input, input.size() * sizeof(float)));
+  CheckCuda(cudaMalloc(
+      d_output, static_cast<std::size_t>(bank_tiles) * 32 * sizeof(float)));
+  CheckCuda(cudaMemcpy(*d_input, input.data(), input.size() * sizeof(float),
+                       cudaMemcpyHostToDevice));
+  for (int i = 0; i < 3; ++i) {
+    ReadBank32<<<bank_tiles, 32>>>(*d_input, *d_output);
+    ReadBank33<<<bank_tiles, 32>>>(*d_input, *d_output);
+  }
+  CheckCuda(cudaDeviceSynchronize());
+  CheckCuda(cudaGetLastError());
+}
+
+float MeasureKernel(cudaEvent_t start, cudaEvent_t stop, float* d_input,
+                    float* d_output, bool padded) {
+  CheckCuda(cudaEventRecord(start));
+  if (padded) {
+    ReadBank33<<<bank_tiles, 32>>>(d_input, d_output);
+  } else {
+    ReadBank32<<<bank_tiles, 32>>>(d_input, d_output);
+  }
+  return TimeKernel(start, stop);
+}
+
+void MeasureBank(float* d_input, float* d_output, int repeats,
+                 std::vector<float>& conflict, std::vector<float>& padded) {
+  cudaEvent_t start = nullptr;
+  cudaEvent_t stop = nullptr;
+  CheckCuda(cudaEventCreate(&start));
+  CheckCuda(cudaEventCreate(&stop));
+  conflict.resize(static_cast<std::size_t>(repeats));
+  padded.resize(static_cast<std::size_t>(repeats));
+  for (int i = 0; i < repeats; ++i) {
+    const std::size_t index = static_cast<std::size_t>(i);
+    conflict[index] = MeasureKernel(start, stop, d_input, d_output, false);
+    padded[index] = MeasureKernel(start, stop, d_input, d_output, true);
+  }
+  cudaEventDestroy(start);
+  cudaEventDestroy(stop);
 }
 
 }  // namespace
@@ -169,49 +220,20 @@ void LaunchTiled(const float* a, const float* b, float* c, int m, int k, int n,
 }
 
 BankTimes LaunchBankBench(int repeats) {
-  std::vector<float> input(static_cast<std::size_t>(kBankTiles) * 32 * 32);
-  for (std::size_t i = 0; i < input.size(); ++i) {
-    input[i] = static_cast<float>(static_cast<int>(i % 32));
-  }
-
+  const std::vector<float> input = FillBankInput();
   float* d_input = nullptr;
   float* d_output = nullptr;
-  CheckCuda(cudaMalloc(&d_input, input.size() * sizeof(float)));
-  CheckCuda(cudaMalloc(
-      &d_output, static_cast<std::size_t>(kBankTiles) * 32 * sizeof(float)));
-  CheckCuda(cudaMemcpy(d_input, input.data(), input.size() * sizeof(float),
-                       cudaMemcpyHostToDevice));
+  PrepareBank(input, &d_input, &d_output);
 
-  cudaEvent_t start = nullptr;
-  cudaEvent_t stop = nullptr;
-  CheckCuda(cudaEventCreate(&start));
-  CheckCuda(cudaEventCreate(&stop));
-  for (int i = 0; i < 3; ++i) {
-    ReadBank32<<<kBankTiles, 32>>>(d_input, d_output);
-    ReadBank33<<<kBankTiles, 32>>>(d_input, d_output);
-  }
-  CheckCuda(cudaDeviceSynchronize());
-  CheckCuda(cudaGetLastError());
-
-  std::vector<float> conflict(static_cast<std::size_t>(repeats));
-  std::vector<float> padded(static_cast<std::size_t>(repeats));
-  for (int i = 0; i < repeats; ++i) {
-    CheckCuda(cudaEventRecord(start));
-    ReadBank32<<<kBankTiles, 32>>>(d_input, d_output);
-    conflict[static_cast<std::size_t>(i)] = TimeKernel(start, stop);
-    CheckCuda(cudaEventRecord(start));
-    ReadBank33<<<kBankTiles, 32>>>(d_input, d_output);
-    padded[static_cast<std::size_t>(i)] = TimeKernel(start, stop);
-  }
+  std::vector<float> conflict;
+  std::vector<float> padded;
+  MeasureBank(d_input, d_output, repeats, conflict, padded);
 
   BankTimes times;
   times.conflict_ms = MedianOf(conflict);
   times.padded_ms = MedianOf(padded);
   times.ok = CheckBank(d_input, d_output, input, false) &&
              CheckBank(d_input, d_output, input, true);
-
-  cudaEventDestroy(start);
-  cudaEventDestroy(stop);
   cudaFree(d_output);
   cudaFree(d_input);
   return times;
