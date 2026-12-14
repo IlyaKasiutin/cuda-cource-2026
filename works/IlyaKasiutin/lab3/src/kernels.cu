@@ -222,8 +222,14 @@ __global__ void SobelSlide(const std::uint8_t* gray, std::uint8_t* output,
 
   const int origin_x = blockIdx.x * BlockWidth;
   const int origin_y = blockIdx.y * output_height;
-  LoadCenterHalo<BlockWidth, BlockHeight, 1>(
-      tile, tile_width, tile_height, gray, width, height, origin_x, origin_y);
+  const int thread = threadIdx.y * BlockWidth + threadIdx.x;
+  constexpr int threads = BlockWidth * BlockHeight;
+  for (int cell = thread; cell < tile_width * tile_height; cell += threads) {
+    const int local_y = cell / tile_width;
+    const int local_x = cell - local_y * tile_width;
+    tile[cell] = PixelOrZero(gray, width, height, origin_x + local_x - 1,
+                             origin_y + local_y - 1);
+  }
   __syncthreads();
 
   const int x = origin_x + threadIdx.x;
