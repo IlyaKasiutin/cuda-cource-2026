@@ -276,45 +276,100 @@ __device__ std::uint8_t ColumnMagnitude(const SobelRow& top,
   return static_cast<std::uint8_t>(rounded > 255 ? 255 : rounded);
 }
 
+struct QuadOrigin {
+  int width;
+  int height;
+  int x;
+  int first_y;
+};
+
+__device__ void ZeroQuadSpan(std::uint8_t* output, int width, int offset,
+                             int span) {
+  for (int row = 0; row < span; ++row) {
+    output[row * width + offset] = 0;
+  }
+}
+
 template <int Rows>
-__device__ void WriteSobelQuad(const std::uint8_t* first_center,
-                               int input_stride, std::uint8_t* output,
-                               int width, int height, int x, int first_y) {
-  const int span = first_y + Rows < height ? Rows : height - first_y;
-  bool interior[4];
+__device__ void WriteQuadBorders(std::uint8_t* output, QuadOrigin origin,
+                                 bool interior[4]) {
+  const int span = origin.first_y + Rows < origin.height
+                       ? Rows
+                       : origin.height - origin.first_y;
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
-    const int column = x + i;
-    interior[i] = column > 0 && column + 1 < width;
-    if (column >= width) {
+    const int column = origin.x + i;
+    interior[i] = column > 0 && column + 1 < origin.width;
+    if (column >= origin.width) {
       continue;
     }
     if (!interior[i]) {
-      for (int row = 0; row < span; ++row) {
-        output[row * width + i] = 0;
-      }
+      ZeroQuadSpan(output, origin.width, i, span);
       continue;
     }
-    if (first_y == 0) {
+    if (origin.first_y == 0) {
       output[i] = 0;
     }
-    if (first_y + Rows >= height) {
-      output[(height - 1 - first_y) * width + i] = 0;
+    if (origin.first_y + Rows >= origin.height) {
+      output[(origin.height - 1 - origin.first_y) * origin.width + i] = 0;
     }
   }
+}
 
-  const int limit = height - 1 - first_y;
-  const int end = limit < Rows ? limit : Rows;
-  const int begin = first_y == 0 ? 1 : 0;
-  if (begin >= end) {
-    return;
-  }
-  bool any_interior = false;
+__device__ bool AnyInterior(const bool interior[4]) {
+  bool any = false;
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
-    any_interior = any_interior || interior[i];
+    any = any || interior[i];
   }
-  if (!any_interior) {
+  return any;
+}
+
+__device__ void PackMagnitudeRow(const SobelRow top[4],
+                                 const SobelRow middle[4],
+                                 const SobelRow bottom[4],
+                                 std::uint8_t* output) {
+  std::uint32_t packed = 0;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const std::uint8_t value = ColumnMagnitude(top[i], middle[i], bottom[i]);
+    packed |= static_cast<std::uint32_t>(value) << (8 * i);
+  }
+  *reinterpret_cast<std::uint32_t*>(output) = packed;
+}
+
+__device__ void StoreMagnitudeRow(const SobelRow top[4],
+                                  const SobelRow middle[4],
+                                  const SobelRow bottom[4],
+                                  const bool interior[4],
+                                  std::uint8_t* output) {
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    if (interior[i]) {
+      output[i] = ColumnMagnitude(top[i], middle[i], bottom[i]);
+    }
+  }
+}
+
+__device__ void ShiftQuadRows(SobelRow top[4], SobelRow middle[4],
+                              const SobelRow bottom[4]) {
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    top[i] = middle[i];
+    middle[i] = bottom[i];
+  }
+}
+
+template <int Rows>
+__device__ void WriteSobelQuad(const std::uint8_t* first_center,
+                               int input_stride, std::uint8_t* output,
+                               QuadOrigin origin) {
+  bool interior[4];
+  WriteQuadBorders<Rows>(output, origin, interior);
+  const int limit = origin.height - 1 - origin.first_y;
+  const int end = limit < Rows ? limit : Rows;
+  const int begin = origin.first_y == 0 ? 1 : 0;
+  if (begin >= end || !AnyInterior(interior)) {
     return;
   }
 
@@ -323,33 +378,18 @@ __device__ void WriteSobelQuad(const std::uint8_t* first_center,
   SobelRow middle[4];
   ReadSobelQuad(input - input_stride, top);
   ReadSobelQuad(input, middle);
-  const bool vector_row = (width & 3) == 0 && x > 0 && x + 4 < width;
+  const bool vector_row =
+      (origin.width & 3) == 0 && origin.x > 0 && origin.x + 4 < origin.width;
   for (int row = begin; row < end; ++row) {
     SobelRow bottom[4];
     ReadSobelQuad(input + input_stride, bottom);
+    std::uint8_t* row_output = output + row * origin.width;
     if (vector_row) {
-      std::uint32_t packed = 0;
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const std::uint8_t value =
-            ColumnMagnitude(top[i], middle[i], bottom[i]);
-        packed |= static_cast<std::uint32_t>(value) << (8 * i);
-      }
-      *reinterpret_cast<std::uint32_t*>(output + row * width) = packed;
+      PackMagnitudeRow(top, middle, bottom, row_output);
     } else {
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        if (!interior[i]) {
-          continue;
-        }
-        output[row * width + i] = ColumnMagnitude(top[i], middle[i], bottom[i]);
-      }
+      StoreMagnitudeRow(top, middle, bottom, interior, row_output);
     }
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      top[i] = middle[i];
-      middle[i] = bottom[i];
-    }
+    ShiftQuadRows(top, middle, bottom);
     input += input_stride;
   }
 }
@@ -376,9 +416,9 @@ __global__ void SobelWide(const std::uint8_t* gray, std::uint8_t* output,
   }
   const int center =
       (threadIdx.y * RowsPerThread + 1) * tile_width + 1 + threadIdx.x * pixels;
+  const QuadOrigin origin{width, height, x, y};
   WriteSobelQuad<RowsPerThread>(tile + center, tile_width,
-                                output + RowIndex(y, x, width), width, height,
-                                x, y);
+                                output + RowIndex(y, x, width), origin);
 }
 
 template <int BlockWidth, int BlockHeight, int RowsPerThread>
