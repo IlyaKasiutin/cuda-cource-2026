@@ -127,13 +127,14 @@ void PrintHelp() {
   std::cout
       << "Использование:\n"
       << "  submission --input <путь> --output <путь>\n"
-      << "             [--mode global|shared|rows]\n"
+      << "             [--mode global|shared|slide|wide]\n"
       << "  submission --synthetic <W> <H> --output <путь> [--bench]\n"
       << "\n"
       << "Аргументы:\n"
       << "  --input <путь>     8-битный PNG без прозрачности, RGB или серый\n"
       << "  --output <путь>    одноканальный 8-битный PNG без прозрачности\n"
-      << "  --mode <режим>     global (по умолчанию), shared или rows\n"
+      << "  --mode <режим>     global (по умолчанию), shared, slide или "
+         "wide\n"
       << "  --block <Bx>x<By>  8x8, 16x16, 32x8, 32x16 или 32x32, по умолчанию "
          "16x16\n"
       << "  --repeats <int>    повторы ядра после прогрева, по умолчанию 100\n"
@@ -228,8 +229,9 @@ void ApplyArg(Args& args, int argc, char** argv, int& index) {
 }
 
 void Validate(const Args& args) {
-  if (args.mode != "global" && args.mode != "shared" && args.mode != "rows") {
-    Fail(2, "режим должен быть global, shared или rows");
+  if (args.mode != "global" && args.mode != "shared" && args.mode != "slide" &&
+      args.mode != "wide") {
+    Fail(2, "режим должен быть global, shared, slide или wide");
   }
   if (!AllowedBlock(args.block_x, args.block_y)) {
     Fail(2, "block должен быть 8x8, 16x16, 32x8, 32x16 или 32x32");
@@ -311,8 +313,12 @@ void LaunchFilter(const Args& args, const std::uint8_t* gray,
     LaunchSobelShared(gray, output, width, height, args.block_x, args.block_y);
     return;
   }
-  if (args.mode == "rows") {
-    LaunchSobelRows(gray, output, width, height, args.block_x, args.block_y);
+  if (args.mode == "slide") {
+    LaunchSobelSlide(gray, output, width, height, args.block_x, args.block_y);
+    return;
+  }
+  if (args.mode == "wide") {
+    LaunchSobelWide(gray, output, width, height, args.block_x, args.block_y);
     return;
   }
   LaunchSobelGlobal(gray, output, width, height, args.block_x, args.block_y);

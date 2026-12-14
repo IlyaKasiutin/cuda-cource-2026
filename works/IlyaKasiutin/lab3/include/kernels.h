@@ -11,5 +11,8 @@ void LaunchSobelGlobal(const std::uint8_t* gray, std::uint8_t* output,
 void LaunchSobelShared(const std::uint8_t* gray, std::uint8_t* output,
                        int width, int height, int block_x, int block_y);
 
-void LaunchSobelRows(const std::uint8_t* gray, std::uint8_t* output, int width,
+void LaunchSobelSlide(const std::uint8_t* gray, std::uint8_t* output, int width,
+                      int height, int block_x, int block_y);
+
+void LaunchSobelWide(const std::uint8_t* gray, std::uint8_t* output, int width,
                      int height, int block_x, int block_y);

@@ -5,7 +5,6 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
   set(CMAKE_CUDA_ARCHITECTURES 75)
 endif()
 
-# LodePNG хранится без расширений .h/.cpp, чтобы проверка стиля его не читала.
 set(LODEPNG_DIR ${CMAKE_CURRENT_BINARY_DIR}/lodepng)
 file(MAKE_DIRECTORY ${LODEPNG_DIR})
 configure_file(vendor/lodepng.header ${LODEPNG_DIR}/lodepng.h COPYONLY)
