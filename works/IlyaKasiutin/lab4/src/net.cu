@@ -11,7 +11,7 @@ constexpr int kW1 = 0;
 constexpr int kB1 = Net::kHidden;
 constexpr int kW2 = Net::kHidden * 2;
 constexpr int kB2 = Net::kHidden * 3;
-constexpr float kInvPi = 0.3183098861837907f;
+constexpr float Pi = 3.14159265358979323846f;
 
 // Row-major C(rows, cols) = A(rows, k) * B(k, cols). cuBLAS stores columns.
 void GemmRow(cublasHandle_t handle, const float* a, const float* b, float* c,
@@ -191,7 +191,7 @@ void Net::GatherBatch(int start, int count) {
 }
 
 void Net::Forward() {
-  LaunchScale(d_x_raw_.data, d_x_.data, batch_, kInvPi);
+  LaunchScale(d_x_raw_.data, d_x_.data, batch_, 1.0 / Pi);
   GemmRow(cublas_, d_x_.data, d_params_.data + kW1, d_z_.data, batch_, 1,
           kHidden);
   LaunchAddBias(d_z_.data, d_params_.data + kB1, batch_, kHidden);
