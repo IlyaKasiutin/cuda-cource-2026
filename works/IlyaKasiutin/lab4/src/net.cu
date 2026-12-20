@@ -44,8 +44,8 @@ void ActivationBackward(cudnnHandle_t handle, cudnnActivationDescriptor_t act,
                         const float* dh, const float* z, float* dz) {
   const float one = 1.f;
   const float zero = 0.f;
-  CUDNN_CHECK(cudnnActivationBackward(handle, act, &one, desc, h, desc, dh, desc,
-                                      z, &zero, desc, dz));
+  CUDNN_CHECK(cudnnActivationBackward(handle, act, &one, desc, h, desc, dh,
+                                      desc, z, &zero, desc, dz));
 }
 
 float ReadDevice(const float* ptr) {
@@ -181,8 +181,7 @@ void Net::UploadIndex(const int* index, int n) {
 }
 
 void Net::GatherBatch(int start, int count) {
-  if (count < 1 || count > max_batch_ || start < 0 ||
-      start + count > data_n_) {
+  if (count < 1 || count > max_batch_ || start < 0 || start + count > data_n_) {
     Fail(2, "размер батча вне диапазона");
   }
   batch_ = count;
@@ -220,7 +219,9 @@ void Net::BackwardGrads() {
   LaunchSumColumns(d_dz_.data, d_grads_.data + kB1, batch_, kHidden);
 }
 
-void Net::Sgd(float lr) { LaunchSgd(d_params_.data, d_grads_.data, kParams, lr); }
+void Net::Sgd(float lr) {
+  LaunchSgd(d_params_.data, d_grads_.data, kParams, lr);
+}
 
 void Net::ZeroEpochSum() {
   CUDA_CHECK(cudaMemset(d_epoch_sum_.data, 0, sizeof(float)));

@@ -78,9 +78,7 @@ def predict(x_path: Path, checkpoint: Path, pred_path: Path) -> list[float]:
     return read_values(pred_path)
 
 
-def frozen_mse(
-    pairs: Path, x_path: Path, checkpoint: Path, pred_path: Path
-) -> float:
+def frozen_mse(pairs: Path, x_path: Path, checkpoint: Path, pred_path: Path) -> float:
     _, target = read_pairs(pairs)
     pred = predict(x_path, checkpoint, pred_path)
     return mse(pred, target)
@@ -131,9 +129,7 @@ def collect(work: Path) -> list[dict[str, float]]:
 
 def save_csv(rows: list[dict[str, float]], path: Path) -> None:
     with path.open("w", encoding="utf-8", newline="") as out:
-        writer = csv.DictWriter(
-            out, fieldnames=["epoch", "train", "val", "test", "overfit"]
-        )
+        writer = csv.DictWriter(out, fieldnames=["epoch", "train", "val", "test", "overfit"])
         writer.writeheader()
         writer.writerows(rows)
 
