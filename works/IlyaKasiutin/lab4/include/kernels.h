@@ -12,6 +12,9 @@ void LaunchReduceSum(const float* in, float* partial, float* out, int n,
 
 void LaunchSumColumns(const float* data, float* out, int rows, int cols);
 
+void LaunchGather(const float* data_x, const float* data_y, const int* index,
+                  float* x, float* y, int start, int n);
+
 void LaunchSgd(float* param, const float* grad, int n, float lr);
 
 void LaunchAddScalar(float* acc, const float* value);

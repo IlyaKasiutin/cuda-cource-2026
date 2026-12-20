@@ -4,6 +4,7 @@
 namespace {
 
 constexpr int kThreads = 256;
+constexpr int kMaxCols = 16;
 
 int BlockCount(int n) {
   int blocks = (n + kThreads - 1) / kThreads;
@@ -11,6 +12,18 @@ int BlockCount(int n) {
     return 1;
   }
   return blocks;
+}
+
+__device__ void SumBlock(float* s) {
+  const int tid = threadIdx.x;
+  __syncthreads();
+  for (int stride = 1; stride < kThreads; stride *= 2) {
+    const int left = 2 * stride * tid;
+    if (left < kThreads) {
+      s[left] += s[left + stride];
+    }
+    __syncthreads();
+  }
 }
 
 __global__ void ScaleKernel(const float* in, float* out, int n, float scale) {
@@ -48,13 +61,7 @@ __global__ void ReduceSumKernel(const float* in, float* out, int n,
     sum += in[i];
   }
   buf[tid] = sum;
-  __syncthreads();
-  for (int stride = kThreads / 2; stride > 0; stride >>= 1) {
-    if (tid < stride) {
-      buf[tid] += buf[tid + stride];
-    }
-    __syncthreads();
-  }
+  SumBlock(buf);
   if (tid == 0) {
     out[blockIdx.x] = buf[0] * scale;
   }
@@ -62,23 +69,36 @@ __global__ void ReduceSumKernel(const float* in, float* out, int n,
 
 __global__ void SumColumnsKernel(const float* data, float* out, int rows,
                                  int cols) {
+  __shared__ float tile[kThreads];
   __shared__ float buf[kThreads];
   const int col = blockIdx.x;
   const int tid = threadIdx.x;
+  const int total = rows * cols;
   float sum = 0.f;
-  for (int row = tid; row < rows; row += kThreads) {
-    sum += data[row * cols + col];
-  }
-  buf[tid] = sum;
-  __syncthreads();
-  for (int stride = kThreads / 2; stride > 0; stride >>= 1) {
-    if (tid < stride) {
-      buf[tid] += buf[tid + stride];
+  for (int base = 0; base < total; base += kThreads) {
+    const int i = base + tid;
+    tile[tid] = i < total ? data[i] : 0.f;
+    __syncthreads();
+    if (i < total && (i % cols) == col) {
+      sum += tile[tid];
     }
     __syncthreads();
   }
+  buf[tid] = sum;
+  SumBlock(buf);
   if (tid == 0) {
     out[col] = buf[0];
+  }
+}
+
+__global__ void GatherKernel(const float* data_x, const float* data_y,
+                             const int* index, float* x, float* y, int start,
+                             int n) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) {
+    const int id = index[start + i];
+    x[i] = data_x[id];
+    y[i] = data_y[id];
   }
 }
 
@@ -99,13 +119,13 @@ __global__ void AddScalarKernel(float* acc, const float* value) {
 
 void LaunchScale(const float* in, float* out, int n, float scale) {
   ScaleKernel<<<BlockCount(n), kThreads>>>(in, out, n, scale);
-  CheckCuda(cudaGetLastError());
+  CUDA_CHECK(cudaGetLastError());
 }
 
 void LaunchAddBias(float* data, const float* bias, int rows, int cols) {
   const int total = rows * cols;
   AddBiasKernel<<<BlockCount(total), kThreads>>>(data, bias, cols, total);
-  CheckCuda(cudaGetLastError());
+  CUDA_CHECK(cudaGetLastError());
 }
 
 void LaunchLossGrad(const float* pred, const float* target, float* grad,
@@ -113,13 +133,13 @@ void LaunchLossGrad(const float* pred, const float* target, float* grad,
   const float inv_n = 1.f / static_cast<float>(n);
   LossGradKernel<<<BlockCount(n), kThreads>>>(pred, target, grad, squared, n,
                                               inv_n);
-  CheckCuda(cudaGetLastError());
+  CUDA_CHECK(cudaGetLastError());
 }
 
 void LaunchReduceSum(const float* in, float* partial, float* out, int n,
                      float scale) {
   if (n <= 0) {
-    CheckCuda(cudaMemset(out, 0, sizeof(float)));
+    CUDA_CHECK(cudaMemset(out, 0, sizeof(float)));
     return;
   }
   int blocks = BlockCount(n);
@@ -128,26 +148,36 @@ void LaunchReduceSum(const float* in, float* partial, float* out, int n,
   }
   if (blocks == 1) {
     ReduceSumKernel<<<1, kThreads>>>(in, out, n, scale);
-    CheckCuda(cudaGetLastError());
+    CUDA_CHECK(cudaGetLastError());
     return;
   }
   ReduceSumKernel<<<blocks, kThreads>>>(in, partial, n, 1.f);
-  CheckCuda(cudaGetLastError());
+  CUDA_CHECK(cudaGetLastError());
   ReduceSumKernel<<<1, kThreads>>>(partial, out, blocks, scale);
-  CheckCuda(cudaGetLastError());
+  CUDA_CHECK(cudaGetLastError());
 }
 
 void LaunchSumColumns(const float* data, float* out, int rows, int cols) {
+  if (cols < 1 || cols > kMaxCols) {
+    Fail(1, "внутренняя ошибка: ширина SumColumns");
+  }
   SumColumnsKernel<<<cols, kThreads>>>(data, out, rows, cols);
-  CheckCuda(cudaGetLastError());
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void LaunchGather(const float* data_x, const float* data_y, const int* index,
+                  float* x, float* y, int start, int n) {
+  GatherKernel<<<BlockCount(n), kThreads>>>(data_x, data_y, index, x, y, start,
+                                            n);
+  CUDA_CHECK(cudaGetLastError());
 }
 
 void LaunchSgd(float* param, const float* grad, int n, float lr) {
   SgdKernel<<<BlockCount(n), kThreads>>>(param, grad, n, lr);
-  CheckCuda(cudaGetLastError());
+  CUDA_CHECK(cudaGetLastError());
 }
 
 void LaunchAddScalar(float* acc, const float* value) {
   AddScalarKernel<<<1, 1>>>(acc, value);
-  CheckCuda(cudaGetLastError());
+  CUDA_CHECK(cudaGetLastError());
 }

@@ -29,5 +29,4 @@ set_target_properties(
   PROPERTIES CXX_STANDARD 17
              CXX_STANDARD_REQUIRED ON
              CUDA_STANDARD 17
-             CUDA_STANDARD_REQUIRED ON
-             CUDA_ARCHITECTURES 75)
+             CUDA_STANDARD_REQUIRED ON)

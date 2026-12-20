@@ -13,6 +13,7 @@
 | прибавление bias, `dp = 2(p−y)/n`, `(p−y)²`, шаг SGD | свои Map-ядра |
 | сумма `(p−y)²` по батчу | свой Reduce, при нескольких блоках второй запуск на GPU |
 | сумма градиента bias по батчу | своё ядро `SumColumns` |
+| сборка батча из уже загруженного train | своё ядро `Gather` |
 | перемешивание, эпохи, чекпоинт | свой код на C++ |
 
 ## Окружение
@@ -28,7 +29,8 @@
 - Флаги: `-DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=75`, для `.cu` ещё `-lineinfo`
 - Эталон шага: Python 3.12, PyTorch 2.11.0
 - Данные: NumPy 2.5.3
-- Профиль шага: Nsight Systems 2026.3.2
+- Профиль шага: Nsight Systems 2026.3.2, Nsight Compute
+- Проверка памяти и барьеров: Compute Sanitizer 2025.2.1
 
 ## Компиляция
 
@@ -96,9 +98,200 @@ theta -= lr * grad          одно Map-ядро по 49 параметрам
 
 `n` в `2/n` и в среднем — фактическое число строк батча. Хвост эпохи не отбрасывается: при 100 примерах и батче 64 шаги идут батчами 64 и 36. Дескриптор cuDNN обновляется, только когда `n` меняется.
 
-Reduce суммирует `n` чисел блоком из 256 потоков. Поток копит свою часть шагом по сетке, блок сводит её в shared memory. Если хватает одного блока, он пишет сумму сразу. Иначе первый запуск пишет не больше 256 частичных сумм, второй одним блоком складывает их. Сумма остаётся на GPU и прибавляется к аккумулятору эпохи. На хост она уходит, только когда печатается строка `train_mse`. Это `cudaMemcpy` одного числа, и он синхронизирует GPU. Печать идёт на каждой 50-й эпохе и на последней. Остальные эпохи синхронизации не ждут.
+Reduce суммирует `n` чисел блоком из 256 потоков. Поток копит свою часть шагом по сетке, блок сводит её в shared memory деревом с последовательной адресацией: `stride = 1, 2, 4, …`, поток `t` складывает ячейки `2·stride·t` и `2·stride·t + stride`. Если хватает одного блока, он пишет сумму сразу. Иначе первый запуск пишет не больше 256 частичных сумм, второй одним блоком складывает их. Сумма остаётся на GPU и прибавляется к аккумулятору эпохи. На хост она уходит, только когда печатается строка `train_mse`. Это `cudaMemcpy` одного числа, и он синхронизирует GPU. Печать идёт на каждой 50-й эпохе и на последней. Остальные эпохи синхронизации не ждут.
 
-Веса заполняет `std::mt19937(seed)`: `W1` и `W2` равномерно на `[-sqrt(6/17), sqrt(6/17)]`, смещения нулевые. Перемешивание эпох — второй `std::mt19937` с тем же seed, отдельно от инициализации. Каждый батч копируется на GPU перед шагом. Буферы, handle cuBLAS, handle cuDNN и дескриптор активации создаются один раз.
+`SumColumns` запускает по блоку на столбец. Блок читает матрицу подряд, кусками по 256 чисел: соседние потоки берут соседние адреса. Нужный столбец поток забирает уже из shared memory и тем же деревом складывает сумму.
+
+Веса заполняет `std::mt19937(seed)`: `W1` и `W2` равномерно на `[-sqrt(6/17), sqrt(6/17)]`, смещения нулевые. Перемешивание эпох — второй `std::mt19937` с тем же seed, отдельно от инициализации. Весь train один раз копируется на GPU. В начале эпохи на GPU уходит только переставленный индекс, батч собирает ядро `Gather`. Буферы, handle cuBLAS, handle cuDNN и дескриптор активации создаются один раз. Память GPU держат объекты `DeviceBuffer`: выделение в конструкторе или `Reset`, освобождение в деструкторе с проверкой `cudaFree`.
+
+## Обучение MLP
+
+Сеть `1 → 16 → 1`. Скрытая ширина \(H = 16\). Обучающий набор — пары \((\hat{x}_k, \hat{y}_k)\), \(k = 0,\ldots,N-1\). Батч из \(n\) примеров записан по строкам. Вход сети — столбец \(X \in \mathbb{R}^{n \times 1}\), метки \(Y \in \mathbb{R}^{n \times 1}\). Параметры:
+
+\[
+W_1 \in \mathbb{R}^{1 \times H},\quad
+b_1 \in \mathbb{R}^{1 \times H},\quad
+W_2 \in \mathbb{R}^{H \times 1},\quad
+b_2 \in \mathbb{R}.
+\]
+
+Вместе это 49 чисел. \(\mathbf{1}_n\) — столбец из \(n\) единиц. \(\odot\) — поэлементное умножение. Индексы батча ниже идут с единицы: \(i = 1,\ldots,n\), \(j = 1,\ldots,H\).
+
+### Создание модели
+
+Параметры сети при создании такие:
+
+\[
+W_1 \in \mathbb{R}^{1 \times 16},\quad
+b_1 \in \mathbb{R}^{1 \times 16},\quad
+W_2 \in \mathbb{R}^{16 \times 1},\quad
+b_2 \in \mathbb{R}.
+\]
+
+`InitWeights` сначала обнуляет все 49 параметров, затем заполняет только веса. Генератор — `std::mt19937(seed)`. Инициализация идет методом [Xavier](https://en.wikipedia.org/wiki/Weight_initialization#:~:text=.-,Glorot%20initialization,-edit): у каждого \(\mathrm{fan_{in}} + \mathrm{fan_{out}} = 17\).
+
+\[
+a = \sqrt{\frac{6}{1 + H}} = \sqrt{\frac{6}{17}}.
+\]
+
+\[
+(W_1)_{1j} \sim \mathcal{U}(-a, a),\qquad
+(W_2)_{j1} \sim \mathcal{U}(-a, a),\qquad
+j = 1,\ldots,H,
+\]
+
+\[
+b_1 = 0,\qquad b_2 = 0.
+\]
+
+Цикл по \(j\) берёт сначала число для \(W_1\), затем следующее число того же генератора для \(W_2\). `Net` выделяет буферы под запрошенный батч и копирует эти 49 чисел на GPU. Второй `std::mt19937` с тем же seed готовит перемешивание эпох. Вектор индексов в начале обучения:
+
+\[
+\pi_k = k,\qquad k = 0,\ldots,N-1.
+\]
+
+### Эпоха `TrainEpoch`
+
+Один вызов `TrainEpoch` — одна эпоха. Сначала `std::shuffle` переставляет \(\pi\). Лосс эпохи обнуляется:
+
+\[
+S \leftarrow 0.
+\]
+
+Дальше идёт цикл по батчам. Для позиции \(\mathrm{start} = 0, B, 2B, \ldots\) фактическая длина
+
+\[
+n = \min(B,\, N - \mathrm{start}),
+\]
+
+где \(B\) — запрошенный размер батча. Хвост короче \(B\) входит в эпоху целиком. Набор \(\hat{x},\hat{y}\) уже лежит на GPU. Ядро `Gather` собирает плотный батч по текущей перестановке. В коде индекс внутри батча идёт с нуля, \(t = 0,\ldots,n-1\):
+
+\[
+x_t^{\mathrm{raw}} = \hat{x}_{\pi_{\mathrm{start}+t}},\qquad
+y_t = \hat{y}_{\pi_{\mathrm{start}+t}}.
+\]
+
+На каждом таком батче `LearnBatch` делает прямой проход, потерю, накопление суммы квадратов, обратный проход и шаг SGD.
+
+### Прямой проход
+
+Сырой вход делится на \(\pi\):
+
+\[
+X = \frac{1}{\pi} X^{\mathrm{raw}}.
+\]
+
+Скрытый слой и выход:
+
+\[
+Z = X W_1 + \mathbf{1}_n b_1,
+\]
+
+\[
+h = \tanh(Z),
+\]
+
+\[
+P = h W_2 + b_2 \mathbf{1}_n.
+\]
+
+По элементам это
+
+\[
+z_{ij} = x_i (W_1)_{1j} + (b_1)_j,\qquad
+h_{ij} = \tanh(z_{ij}),\qquad
+p_i = \sum_{j=1}^{H} h_{ij} (W_2)_{j1} + b_2.
+\]
+
+Для backward сохраняются \(X\), \(Z\), \(h\) и \(P\).
+
+### Лосс батча
+
+Лосс для шага — среднее квадратов по фактическому \(n\):
+
+\[
+L = \frac{1}{n} \sum_{i=1}^{n} (p_i - y_i)^2.
+\]
+
+Ядро пишет квадраты и градиент прогноза сразу:
+
+\[
+s_i = (p_i - y_i)^2,\qquad
+\frac{\partial L}{\partial p_i} = \frac{2}{n}(p_i - y_i).
+\]
+
+Reduce складывает квадраты:
+
+\[
+S_{\mathrm{batch}} = \sum_{i=1}^{n} s_i.
+\]
+
+Накопление в течение эпохи:
+
+\[
+S \leftarrow S + S_{\mathrm{batch}}.
+\]
+
+### Обратное распространение ошибки
+
+Градиенты считаются по среднему \(L\), поэтому множитель \(2/n\) уже стоит в \(\partial L / \partial P\).
+
+\[
+\frac{\partial L}{\partial W_2} = h^{\top} \frac{\partial L}{\partial P},
+\qquad
+\frac{\partial L}{\partial b_2} = \mathbf{1}_n^{\top} \frac{\partial L}{\partial P},
+\]
+
+\[
+\frac{\partial L}{\partial h} = \frac{\partial L}{\partial P}\, W_2^{\top}.
+\]
+
+Производная \(\tanh\): \(\tanh'(z) = 1 - \tanh^2(z)\). cuDNN берёт уже посчитанный выход \(h_{ij}\):
+
+\[
+\frac{\partial L}{\partial Z} = \frac{\partial L}{\partial h} \odot \bigl(1 - h \odot h\bigr).
+\]
+
+Первый слой, вход уже равен \(x / \pi\):
+
+\[
+\frac{\partial L}{\partial W_1} = X^{\top} \frac{\partial L}{\partial Z},
+\qquad
+\frac{\partial L}{\partial b_1} = \mathbf{1}_n^{\top} \frac{\partial L}{\partial Z}.
+\]
+
+По элементам:
+
+\[
+\frac{\partial L}{\partial (W_2)_{j1}} = \sum_{i=1}^{n} h_{ij} \frac{\partial L}{\partial p_i},\qquad
+\frac{\partial L}{\partial b_2} = \sum_{i=1}^{n} \frac{\partial L}{\partial p_i},
+\]
+
+\[
+\frac{\partial L}{\partial h_{ij}} = \frac{\partial L}{\partial p_i} (W_2)_{j1},\qquad
+\frac{\partial L}{\partial z_{ij}} = \frac{\partial L}{\partial h_{ij}} \bigl(1 - h_{ij}^2\bigr),
+\]
+
+\[
+\frac{\partial L}{\partial (W_1)_{1j}} = \sum_{i=1}^{n} x_i \frac{\partial L}{\partial z_{ij}},\qquad
+\frac{\partial L}{\partial (b_1)_j} = \sum_{i=1}^{n} \frac{\partial L}{\partial z_{ij}}.
+\]
+
+### Шаг SGD
+
+Все 49 параметров обновляются одним правилом с шагом \(\eta\):
+
+\[
+\theta \leftarrow \theta - \eta \frac{\partial L}{\partial \theta}.
+\]
+
+После последнего батча эпохи, если нужен лог, MSE эпохи читается с GPU:
+
+\[
+\mathrm{MSE} = \frac{S}{N}.
+\]
+
+Деление одно, на полное \(N\): короткий хвост добавляет в \(S\) меньше слагаемых и тем самым входит в среднее со своим весом.
 
 ## Проверка корректности
 
@@ -119,27 +312,49 @@ Reduce суммирует `n` чисел блоком из 256 потоков. �
 
 Команда сверки: `./build/submission --mode check --output /tmp/lab4/check.txt`, затем `python3 tests/step_check.py /tmp/lab4/check.txt`.
 
+Compute Sanitizer на `--mode check` и на коротком train `--epochs 2`: `memcheck`, `racecheck`, `initcheck` и `synccheck` дали 0 ошибок.
+
+```bash
+compute-sanitizer --tool memcheck --error-exitcode 99 ./build/submission --mode check --output /tmp/lab4/check.txt
+compute-sanitizer --tool racecheck --error-exitcode 99 ./build/submission --mode check --output /tmp/lab4/check.txt
+compute-sanitizer --tool initcheck --error-exitcode 99 ./build/submission --mode check --output /tmp/lab4/check.txt
+compute-sanitizer --tool synccheck --error-exitcode 99 ./build/submission --mode check --output /tmp/lab4/check.txt
+compute-sanitizer --tool memcheck --error-exitcode 99 ./build/submission --mode train --input data/train.txt --output /tmp/lab4/san.ckpt --epochs 2
+```
+
 ## Результаты
 
-Данные: seed 42, `x` равномерно на `[-π, π]`, `y = sin(x)`, затем перемешивание. Train 4096, val 512, test 512, общих `x` нет. Обучение — значения по умолчанию: seed 42, `lr 0.1`, batch 64, 1000 эпох. Команда заняла 4 секунды вместе с чтением файла, 20 синхронизациями лога и записью чекпоинта.
+Данные: seed 42, `x` равномерно на `[-π, π]`, `y = sin(x)`, затем перемешивание. Train 4096, val 512, test 512, общих `x` нет. Обучение — значения по умолчанию: seed 42, `lr 0.1`, batch 64, 1000 эпох. Команда заняла 6 секунд вместе с чтением файла, 20 синхронизациями лога и записью чекпоинта.
 
 Строка `train_mse` — потеря текущей эпохи, пока веса ещё обновляются, поэтому соседние эпохи скачут. Числа ниже — прямой проход уже замороженных весов.
 
-| Эпоха | train_mse в логе |
-| --- | --- |
-| 50 | 0.00454 |
-| 200 | 0.00303 |
-| 400 | 0.00180 |
-| 750 | 0.000208 |
-| 850 | 7.13e-5 |
-| 1000 | 0.000630 |
+Кривые сняты скриптом `tests/plot_curves.py`. Для каждой точки обучение начинается с нуля с тем же seed и останавливается на этой эпохе, затем считается MSE замороженных весов. На полном наборе шаг `lr 0.1` даёт скачки: train, val и test поднимаются и опускаются вместе. К 1000-й эпохе test MSE равен `0.00112`. На 16 точках батч один, кривая падает ровно, до `0.00997`.
 
-| Набор | MSE сети | MSE константы | Доля константы |
-| --- | --- | --- | --- |
-| train, замороженные веса | 0.001127 | 0.504 | 0.00224 |
-| val | 0.001123 | 0.496 | 0.00226 |
-| test | 0.001123 | 0.474 | 0.00237 |
-| test, сеть до обучения | 0.231 | 0.474 | 0.488 |
+![MSE train, val и test по эпохам](images/learning_curves.png)
+
+![MSE на 16 точках по эпохам](images/overfit_curve.png)
+
+![Прогноз на test до и после обучения](images/fit.png)
+
+![Модуль ошибки на test](images/test_error.png)
+
+Числа кривых лежат в `images/learning_curves.csv`.
+
+| Эпоха | train_mse |
+| ----- | --------- |
+| 50    | 0.00454   |
+| 200   | 0.00303   |
+| 400   | 0.00180   |
+| 750   | 0.000208  |
+| 850   | 7.13e-5   |
+| 1000  | 0.000630  |
+
+| Набор                    | MSE сети | MSE константы | Доля от константы |
+| ------------------------ | -------- | ------------- | ----------------- |
+| train, замороженные веса | 0.001127 | 0.504         | 0.00224           |
+| val                      | 0.001123 | 0.496         | 0.00226           |
+| test                     | 0.001123 | 0.474         | 0.00237           |
+| test, сеть до обучения   | 0.231    | 0.474         | 0.488             |
 
 Константа — среднее `y` на train, `-0.00703`. Порог задания — 20% ошибки этой константы. На test сеть даёт 0.24% от неё. Необученная сеть на тех же точках даёт 0.231, в 206 раз больше обученной.
 
@@ -186,46 +401,49 @@ Reduce суммирует `n` чисел блоком из 256 потоков. �
 
 | Вариант | Батч | Шаг, мс | На пример, мкс |
 | --- | --- | --- | --- |
-| наивный, malloc и D2H каждый шаг | 32 | 0.105 | 3.29 |
-| буферы один раз | 32 | 0.0681 | 2.13 |
-| буферы один раз | 256 | 0.0720 | 0.281 |
+| наивный, malloc и D2H каждый шаг | 32 | 0.101 | 3.15 |
+| буферы один раз | 32 | 0.0674 | 2.11 |
+| буферы один раз | 256 | 0.0767 | 0.300 |
 
 Один и тот же шаг в двух вариантах даёт одинаковые веса: max abs `0`.
 
-Фазы одного шага — медиана 30 запусков `cudaEvent` после тех же 10 прогревов. В окно попадает и пауза, пока CPU ставит в очередь следующее короткое ядро.
+Фазы одного шага — медиана 30 запусков `cudaEvent` после тех же 10 прогревов. В окно попадает и пауза, пока CPU ставит в очередь следующее короткое ядро. Bench по-прежнему копирует готовый батч с CPU: так сравниваются выделение буферов и чтение loss, без пути `Gather`.
 
 | Батч | H2D, мс | Forward, мс | Loss и Reduce, мс | Backward, мс | SGD, мс |
 | --- | --- | --- | --- | --- | --- |
-| 32 | 0.0125 | 0.0266 | 0.0073 | 0.0275 | 0.0040 |
-| 256 | 0.0136 | 0.0232 | 0.0076 | 0.0299 | 0.0050 |
+| 32 | 0.0129 | 0.0250 | 0.0069 | 0.0289 | 0.0039 |
+| 256 | 0.0132 | 0.0252 | 0.0069 | 0.0403 | 0.0038 |
 
-Nsight Systems, обычный train, `--epochs 20`, batch 64. Это 1280 шагов. На шаг 16 запусков ядер: масштаб `x`, два `Sgemm` и два bias вперёд, `tanh`, Map потери, Reduce, прибавление суммы к эпохе, три `Sgemm` назад (`dW2`, `dh`, `dW1`), две суммы bias, `tanh` backward и SGD.
+Nsight Systems, обычный train, `--epochs 20`, batch 64. Это 1280 шагов. На шаг 17 запусков ядер: `Gather`, масштаб `x`, два `Sgemm` и два bias вперёд, `tanh`, Map потери, Reduce, прибавление суммы к эпохе, три `Sgemm` назад (`dW2`, `dh`, `dW1`), две суммы bias, `tanh` backward и SGD.
 
-Суммарное время ядер — 36.4 мс, то есть 28.4 мкс чистого счёта на шаг. Доли этого времени:
+Суммарное время ядер — 40.3 мс, то есть 31.4 мкс чистого счёта на шаг. Доли этого времени:
 
 | Ядра шага | Доля GPU-времени |
 | --- | --- |
-| cuBLAS GEMM, пять запусков на шаг | 35.2% |
-| `SumColumns`, градиент bias | 13.6% |
-| `AddBias` | 10.2% |
-| cuDNN `tanh` вперёд и назад | 15.0% |
-| `ReduceSum` | 6.7% |
-| `AddScalar` | 5.0% |
-| `LossGrad` | 4.9% |
-| `Sgd` | 4.7% |
-| `Scale`, деление на `π` | 4.7% |
+| cuBLAS GEMM, пять запусков на шаг | 31.4% |
+| `SumColumns`, градиент bias | 17.2% |
+| cuDNN `tanh` вперёд и назад | 13.5% |
+| `AddBias` | 9.1% |
+| `ReduceSum` | 6.0% |
+| `Gather`, сборка батча | 5.6% |
+| `AddScalar` | 4.4% |
+| `LossGrad` | 4.3% |
+| `Scale`, деление на `π` | 4.3% |
+| `Sgd` | 4.2% |
 
-`cudaLaunchKernel` в этом прогоне — 20480 вызовов, в среднем 5.9 мкс на вызов со стороны CPU. Копий H2D — 2561, на GPU они занимают 1.16 мс и 0.656 МБ. Копий D2H — две: loss последней эпохи и выгрузка весов. Эпохи 1–19 лог не печатают и GPU для этого не ждут.
+`cudaLaunchKernel` в этом прогоне — 21760 вызовов, медиана 5.8 мкс на вызов со стороны CPU. Копий H2D — 23: веса, весь train и индекс каждой из 20 эпох. На GPU они занимают 0.027 мс и 0.361 МБ. Копий D2H — две: loss последней эпохи и выгрузка весов. Эпохи 1–19 лог не печатают и GPU для этого не ждут.
 
-`cudaFree` в сводке API занимает 52% времени, но это один вызов на 161 мс в конце процесса. Медиана `cudaFree` — 2.8 мкс. `cudaMalloc` в этом прогоне — 19 вызовов на старте, в шаге обучения его нет.
+Nsight Compute на первом шаге train, batch 64. У `ReduceSum` и обоих запусков `SumColumns` доля полезных байт в секторе глобального чтения — 100%. У `Gather` — 18%: индекс после shuffle читает train не подряд.
 
-Узкое место шага — цепочка из 16 коротких ядер. Forward и backward длиннее Reduce и SGD. Батч 256 против 32 почти не меняет время шага, 0.072 мс против 0.068 мс, поэтому время на пример падает с 2.13 мкс до 0.28 мкс. Повторное выделение буферов и чтение loss на каждом шаге добавляют свои 0.037 мс: 0.105 мс против 0.068 мс, в 1.54 раза. Обучение в отчёте идёт вариантом с одним выделением. Его один шаг совпадает с PyTorch.
+`cudaFree` в сводке API занимает 70% времени, но это освобождение в конце процесса. `cudaMalloc` в этом прогоне — 22 вызова на старте, в шаге обучения его нет.
+
+Узкое место шага — цепочка из 17 коротких ядер. Forward и backward длиннее Reduce и SGD. Батч 256 против 32 почти не меняет время шага, 0.077 мс против 0.067 мс, поэтому время на пример падает с 2.11 мкс до 0.30 мкс. Повторное выделение буферов и чтение loss на каждом шаге добавляют свои 0.034 мс: 0.101 мс против 0.067 мс, в 1.50 раза. Обучение в отчёте идёт вариантом с одним выделением. Его один шаг совпадает с PyTorch.
 
 ## Выводы
 
 Сеть `1 → 16 → 1` с `tanh` и входом `x / π` на значениях по умолчанию доходит до test MSE `0.00112`. Это 0.24% ошибки константного прогноза при пороге 20%. Train, val и test после заморозки весов совпадают до третьего знака. На 16 точках те же настройки повторяют форму `sin`, MSE `0.00997` против `0.469` у константы.
 
-Считать на этом размере нечего: ядра шага укладываются в 28 мкс, а стенка шага около 68 мкс из-за запусков. Переиспользование буферов и отказ от чтения loss на каждом батче ускоряют шаг в 1.54 раза и не меняют веса. Увеличение батча с 32 до 256 ускоряет обработку одного примера примерно в 7.6 раза, потому что время шага остаётся тем же.
+Считать на этом размере нечего: ядра шага укладываются в 31 мкс, а стенка шага около 67 мкс из-за запусков. Переиспользование буферов и отказ от чтения loss на каждом батче ускоряют шаг в 1.50 раза и не меняют веса. Увеличение батча с 32 до 256 ускоряет обработку одного примера примерно в 7.0 раза, потому что время шага остаётся тем же. Train на GPU убирает H2D каждого батча: за 20 эпох копий Host→Device стало 23 вместо 2561.
 
 ## Воспроизводимость
 
@@ -275,14 +493,22 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=75
 cmake --build build --target submission
 ./build/submission --mode check --output /tmp/lab4/check.txt
 python3 tests/step_check.py /tmp/lab4/check.txt
+compute-sanitizer --tool memcheck --error-exitcode 99 ./build/submission --mode check --output /tmp/lab4/check.txt
+compute-sanitizer --tool racecheck --error-exitcode 99 ./build/submission --mode check --output /tmp/lab4/check.txt
+compute-sanitizer --tool initcheck --error-exitcode 99 ./build/submission --mode check --output /tmp/lab4/check.txt
+compute-sanitizer --tool synccheck --error-exitcode 99 ./build/submission --mode check --output /tmp/lab4/check.txt
 mkdir -p /tmp/lab4
 ./build/submission --mode train --input data/train.txt --output /tmp/lab4/model.ckpt
 cp data/test_x.txt /tmp/lab4/test_x.txt
 ./build/submission --input /tmp/lab4/test_x.txt --output /tmp/lab4/pred.txt
 ./build/submission --mode eval --input /tmp/lab4/test_x.txt --output /tmp/lab4/pred_eval.txt
 python3 tests/mse.py data/train.txt data/test.txt /tmp/lab4/pred.txt
+python3 tests/plot_curves.py
 ./build/submission --mode train --input data/overfit.txt --output /tmp/lab4/over.ckpt
 ./build/submission --mode bench --output /tmp/lab4/bench.txt
 nsys profile --trace=cuda --stats=true -o /tmp/lab4/train --force-overwrite true \
   ./build/submission --mode train --input data/train.txt --output /tmp/lab4/nsys.ckpt --epochs 20
+ncu --kernel-name regex:SumColumnsKernel\|ReduceSumKernel\|GatherKernel --launch-count 6 \
+  --metrics gpu__time_duration.sum,smsp__sass_average_data_bytes_per_sector_mem_global_op_ld.pct \
+  ./build/submission --mode train --input data/train.txt --output /tmp/lab4/ncu.ckpt --epochs 1
 ```

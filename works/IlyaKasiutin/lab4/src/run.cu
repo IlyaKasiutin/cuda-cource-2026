@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "cuda_check.h"
+#include "device_buffer.h"
 #include "io.h"
 #include "kernels.h"
 #include "net.h"
@@ -67,19 +68,7 @@ bool Close(float got, float ref, float atol, float rtol) {
   return std::fabs(got - ref) <= atol + rtol * std::fabs(ref);
 }
 
-void PackBatch(const Dataset& data, const std::vector<int>& index, int start,
-               int count, std::vector<float>& x, std::vector<float>& y) {
-  x.resize(static_cast<std::size_t>(count));
-  y.resize(static_cast<std::size_t>(count));
-  for (int i = 0; i < count; ++i) {
-    const int id = index[static_cast<std::size_t>(start + i)];
-    x[static_cast<std::size_t>(i)] = data.x[static_cast<std::size_t>(id)];
-    y[static_cast<std::size_t>(i)] = data.y[static_cast<std::size_t>(id)];
-  }
-}
-
-void LearnBatch(Net& net, const float* x, const float* y, int n, float lr) {
-  net.Upload(x, y, n);
+void LearnBatch(Net& net, float lr) {
   net.Forward();
   net.Loss();
   net.AccumulateSquares();
@@ -90,14 +79,13 @@ void LearnBatch(Net& net, const float* x, const float* y, int n, float lr) {
 float TrainEpoch(Net& net, const Dataset& data, std::vector<int>& index,
                  std::mt19937& rng, float lr, int batch, bool read_loss) {
   std::shuffle(index.begin(), index.end(), rng);
+  net.UploadIndex(index.data(), static_cast<int>(index.size()));
   net.ZeroEpochSum();
-  std::vector<float> x;
-  std::vector<float> y;
   const int n = static_cast<int>(data.x.size());
   for (int start = 0; start < n; start += batch) {
     const int count = std::min(batch, n - start);
-    PackBatch(data, index, start, count, x, y);
-    LearnBatch(net, x.data(), y.data(), count, lr);
+    net.GatherBatch(start, count);
+    LearnBatch(net, lr);
   }
   if (!read_loss) {
     return 0.f;
@@ -114,21 +102,15 @@ void PredictRange(Net& net, const std::vector<float>& x, int start, int count,
 
 float ReduceOnDevice(const std::vector<float>& values) {
   const int n = static_cast<int>(values.size());
-  float* in = nullptr;
-  float* partial = nullptr;
-  float* out = nullptr;
-  CheckCuda(cudaMalloc(&in, static_cast<std::size_t>(n) * sizeof(float)));
-  CheckCuda(cudaMalloc(&partial, 256 * sizeof(float)));
-  CheckCuda(cudaMalloc(&out, sizeof(float)));
-  CheckCuda(cudaMemcpy(in, values.data(),
-                       static_cast<std::size_t>(n) * sizeof(float),
-                       cudaMemcpyHostToDevice));
-  LaunchReduceSum(in, partial, out, n, 1.f);
+  DeviceBuffer<float> in(static_cast<std::size_t>(n));
+  DeviceBuffer<float> partial(256);
+  DeviceBuffer<float> out(1);
+  CUDA_CHECK(cudaMemcpy(in.data, values.data(),
+                        static_cast<std::size_t>(n) * sizeof(float),
+                        cudaMemcpyHostToDevice));
+  LaunchReduceSum(in.data, partial.data, out.data, n, 1.f);
   float sum = 0.f;
-  CheckCuda(cudaMemcpy(&sum, out, sizeof(float), cudaMemcpyDeviceToHost));
-  cudaFree(out);
-  cudaFree(partial);
-  cudaFree(in);
+  CUDA_CHECK(cudaMemcpy(&sum, out.data, sizeof(float), cudaMemcpyDeviceToHost));
   return sum;
 }
 
@@ -301,7 +283,7 @@ void Warmup(Net& net, const Pair& data, float lr) {
     net.BackwardGrads();
     net.Sgd(lr);
   }
-  CheckCuda(cudaDeviceSynchronize());
+  CUDA_CHECK(cudaDeviceSynchronize());
 }
 
 float TimeGroup(Net& net, const Pair& data, float lr, bool naive,
@@ -322,7 +304,7 @@ float TimeGroup(Net& net, const Pair& data, float lr, bool naive,
     }
   }
   if (!sync_loss) {
-    CheckCuda(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaDeviceSynchronize());
   }
   const auto t1 = std::chrono::steady_clock::now();
   const float ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
@@ -344,25 +326,25 @@ float MedianStep(int batch, bool naive, bool sync_loss, int groups, float lr) {
 }
 
 float EventMs(cudaEvent_t start, cudaEvent_t stop) {
-  CheckCuda(cudaEventSynchronize(stop));
+  CUDA_CHECK(cudaEventSynchronize(stop));
   float ms = 0.f;
-  CheckCuda(cudaEventElapsedTime(&ms, start, stop));
+  CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
   return ms;
 }
 
 PhaseMs OnePhase(Net& net, const Pair& data, float lr, cudaEvent_t* ev) {
   const int n = static_cast<int>(data.x.size());
-  CheckCuda(cudaEventRecord(ev[0]));
+  CUDA_CHECK(cudaEventRecord(ev[0]));
   net.Upload(data.x.data(), data.y.data(), n);
-  CheckCuda(cudaEventRecord(ev[1]));
+  CUDA_CHECK(cudaEventRecord(ev[1]));
   net.Forward();
-  CheckCuda(cudaEventRecord(ev[2]));
+  CUDA_CHECK(cudaEventRecord(ev[2]));
   net.Loss();
-  CheckCuda(cudaEventRecord(ev[3]));
+  CUDA_CHECK(cudaEventRecord(ev[3]));
   net.BackwardGrads();
-  CheckCuda(cudaEventRecord(ev[4]));
+  CUDA_CHECK(cudaEventRecord(ev[4]));
   net.Sgd(lr);
-  CheckCuda(cudaEventRecord(ev[5]));
+  CUDA_CHECK(cudaEventRecord(ev[5]));
   PhaseMs phase;
   phase.h2d = EventMs(ev[0], ev[1]);
   phase.forward = EventMs(ev[1], ev[2]);
@@ -403,14 +385,14 @@ PhaseMs MeasurePhase(int batch, int repeats, float lr) {
   Warmup(net, data, lr);
   cudaEvent_t ev[6];
   for (cudaEvent_t& event : ev) {
-    CheckCuda(cudaEventCreate(&event));
+    CUDA_CHECK(cudaEventCreate(&event));
   }
   std::vector<PhaseMs> samples(static_cast<std::size_t>(repeats));
   for (PhaseMs& sample : samples) {
     sample = OnePhase(net, data, lr, ev);
   }
   for (cudaEvent_t event : ev) {
-    cudaEventDestroy(event);
+    CUDA_CHECK(cudaEventDestroy(event));
   }
   return MedianPhase(samples);
 }
@@ -469,6 +451,8 @@ void RunTrain(const Args& args) {
   InitWeights(weights, static_cast<unsigned>(args.seed));
   Net net(args.batch);
   net.CopyWeightsFrom(weights);
+  net.UploadDataset(data.x.data(), data.y.data(),
+                    static_cast<int>(data.x.size()));
   std::mt19937 rng(static_cast<unsigned>(args.seed));
   std::vector<int> index(data.x.size());
   std::iota(index.begin(), index.end(), 0);

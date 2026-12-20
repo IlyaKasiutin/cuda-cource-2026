@@ -3,6 +3,7 @@
 #include <vector>
 
 #include "cuda_check.h"
+#include "device_buffer.h"
 
 class Net {
  public:
@@ -17,6 +18,9 @@ class Net {
 
   void RecreateWorkspace();
   void Upload(const float* x, const float* y, int n);
+  void UploadDataset(const float* x, const float* y, int n);
+  void UploadIndex(const int* index, int n);
+  void GatherBatch(int start, int count);
   void Forward();
   void Loss();
   void BackwardGrads();
@@ -41,27 +45,31 @@ class Net {
   int max_batch_ = 0;
   int batch_ = 0;
   int bound_ = -1;
+  int data_n_ = 0;
 
   cublasHandle_t cublas_ = nullptr;
   cudnnHandle_t cudnn_ = nullptr;
   cudnnActivationDescriptor_t act_ = nullptr;
   cudnnTensorDescriptor_t hidden_ = nullptr;
 
-  float* d_x_raw_ = nullptr;
-  float* d_x_ = nullptr;
-  float* d_y_ = nullptr;
-  float* d_z_ = nullptr;
-  float* d_h_ = nullptr;
-  float* d_p_ = nullptr;
-  float* d_sq_ = nullptr;
-  float* d_dp_ = nullptr;
-  float* d_dh_ = nullptr;
-  float* d_dz_ = nullptr;
-  float* d_params_ = nullptr;
-  float* d_grads_ = nullptr;
-  float* d_loss_ = nullptr;
-  float* d_partial_ = nullptr;
-  float* d_epoch_sum_ = nullptr;
+  DeviceBuffer<float> d_x_raw_;
+  DeviceBuffer<float> d_x_;
+  DeviceBuffer<float> d_y_;
+  DeviceBuffer<float> d_z_;
+  DeviceBuffer<float> d_h_;
+  DeviceBuffer<float> d_p_;
+  DeviceBuffer<float> d_sq_;
+  DeviceBuffer<float> d_dp_;
+  DeviceBuffer<float> d_dh_;
+  DeviceBuffer<float> d_dz_;
+  DeviceBuffer<float> d_params_;
+  DeviceBuffer<float> d_grads_;
+  DeviceBuffer<float> d_loss_;
+  DeviceBuffer<float> d_partial_;
+  DeviceBuffer<float> d_epoch_sum_;
+  DeviceBuffer<float> d_data_x_;
+  DeviceBuffer<float> d_data_y_;
+  DeviceBuffer<int> d_index_;
 };
 
 void InitWeights(std::vector<float>& weights, unsigned seed);
