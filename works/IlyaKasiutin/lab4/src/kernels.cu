@@ -102,9 +102,10 @@ __global__ void GatherKernel(const float* data_x, const float* data_y,
   }
 }
 
-__global__ void GatherScaleKernel(const float* data_x, const float* data_y,
-                                  const int* index, float* x, float* y,
-                                  int start, int n, float scale) {
+__global__ void GatherScaleKernelOptimized(const float* data_x,
+                                           const float* data_y,
+                                           const int* index, float* x, float* y,
+                                           int start, int n, float scale) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) {
     const int id = index[start + i];
@@ -113,9 +114,10 @@ __global__ void GatherScaleKernel(const float* data_x, const float* data_y,
   }
 }
 
-__global__ void LossReduceKernel(const float* pred, const float* target,
-                                 float* grad, float* squared, float* loss,
-                                 float* epoch_sum, int n, float inv_n) {
+__global__ void LossReduceKernelOptimized(const float* pred, const float* target,
+                                          float* grad, float* squared,
+                                          float* loss, float* epoch_sum, int n,
+                                          float inv_n) {
   __shared__ float buf[kThreads];
   const int tid = threadIdx.x;
   float sq = 0.f;
@@ -206,21 +208,21 @@ void LaunchGather(const float* data_x, const float* data_y, const int* index,
   CUDA_CHECK(cudaGetLastError());
 }
 
-void LaunchGatherScale(const float* data_x, const float* data_y,
-                       const int* index, float* x, float* y, int start, int n,
-                       float scale) {
-  GatherScaleKernel<<<BlockCount(n), kThreads>>>(data_x, data_y, index, x, y,
-                                                 start, n, scale);
+void LaunchGatherScaleOptimized(const float* data_x, const float* data_y,
+                                const int* index, float* x, float* y, int start,
+                                int n, float scale) {
+  GatherScaleKernelOptimized<<<BlockCount(n), kThreads>>>(
+      data_x, data_y, index, x, y, start, n, scale);
   CUDA_CHECK(cudaGetLastError());
 }
 
-void LaunchLossReduce(const float* pred, const float* target, float* grad,
-                      float* squared, float* partial, float* loss,
-                      float* epoch_sum, int n) {
+void LaunchLossReduceOptimized(const float* pred, const float* target,
+                               float* grad, float* squared, float* partial,
+                               float* loss, float* epoch_sum, int n) {
   const float inv_n = 1.f / static_cast<float>(n);
   if (n <= kThreads) {
-    LossReduceKernel<<<1, kThreads>>>(pred, target, grad, squared, loss,
-                                      epoch_sum, n, inv_n);
+    LossReduceKernelOptimized<<<1, kThreads>>>(pred, target, grad, squared, loss,
+                                               epoch_sum, n, inv_n);
     CUDA_CHECK(cudaGetLastError());
     return;
   }

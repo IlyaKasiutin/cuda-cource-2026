@@ -144,7 +144,6 @@ void Net::Upload(const float* x, const float* y, int n) {
     Fail(2, "размер батча вне диапазона");
   }
   batch_ = n;
-  input_scaled_ = false;
   BindBatch(n);
   CUDA_CHECK(cudaMemcpy(d_x_raw_.data, x,
                         static_cast<std::size_t>(n) * sizeof(float),
@@ -186,16 +185,13 @@ void Net::GatherBatch(int start, int count) {
     Fail(2, "размер батча вне диапазона");
   }
   batch_ = count;
-  input_scaled_ = true;
   BindBatch(count);
-  LaunchGatherScale(d_data_x_.data, d_data_y_.data, d_index_.data, d_x_.data,
-                    d_y_.data, start, count, 1.0f / Pi);
+  LaunchGather(d_data_x_.data, d_data_y_.data, d_index_.data, d_x_raw_.data,
+               d_y_.data, start, count);
 }
 
 void Net::Forward() {
-  if (!input_scaled_) {
-    LaunchScale(d_x_raw_.data, d_x_.data, batch_, 1.0 / Pi);
-  }
+  LaunchScale(d_x_raw_.data, d_x_.data, batch_, 1.0 / Pi);
   GemmRow(cublas_, d_x_.data, d_params_.data + kW1, d_z_.data, batch_, 1,
           kHidden);
   LaunchAddBias(d_z_.data, d_params_.data + kB1, batch_, kHidden);
@@ -206,13 +202,8 @@ void Net::Forward() {
 }
 
 void Net::Loss() {
-  LaunchLossReduce(d_p_.data, d_y_.data, d_dp_.data, d_sq_.data,
-                   d_partial_.data, d_loss_.data, nullptr, batch_);
-}
-
-void Net::LossAccum() {
-  LaunchLossReduce(d_p_.data, d_y_.data, d_dp_.data, d_sq_.data,
-                   d_partial_.data, d_loss_.data, d_epoch_sum_.data, batch_);
+  LaunchLossGrad(d_p_.data, d_y_.data, d_dp_.data, d_sq_.data, batch_);
+  LaunchReduceSum(d_sq_.data, d_partial_.data, d_loss_.data, batch_, 1.f);
 }
 
 void Net::BackwardGrads() {
