@@ -220,10 +220,7 @@ y_t = \hat{y}_{\pi_{\mathrm{start}+t}}.
 
 \[
 Z^{(\ell)}_{i,o,h,w}
-=
-b^{(\ell)}_o
-+
-\sum_{c,u,v}
+= b^{(\ell)}_o + \sum_{c,u,v}
 K^{(\ell)}_{o,c,u,v}\,
 X^{(\ell)}_{i,c,h+u-p,w+v-p},
 \]
@@ -325,13 +322,10 @@ ReLU пропускает градиент только там, где выхо�
 
 \[
 \frac{\partial L}{\partial (H_1)_{ij}}
-=
-r_i
+= r_i
 \Biggl(
-\frac{\partial L}{\partial \hat{H}_{ij}}
--
-\overline{\frac{\partial L}{\partial \hat{H}_i}}
--
+\frac{\partial L}{\partial \hat{H}_{ij}} -
+\overline{\frac{\partial L}{\partial \hat{H}_i}} -
 \hat{H}_{ij}\,
 \overline{\frac{\partial L}{\partial \hat{H}_i} \odot \hat{H}_i}
 \Biggr),
