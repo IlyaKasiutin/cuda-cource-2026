@@ -15,6 +15,14 @@ void LaunchSumColumns(const float* data, float* out, int rows, int cols);
 void LaunchGather(const float* data_x, const float* data_y, const int* index,
                   float* x, float* y, int start, int n);
 
+void LaunchGatherScale(const float* data_x, const float* data_y,
+                       const int* index, float* x, float* y, int start, int n,
+                       float scale);
+
+void LaunchLossReduce(const float* pred, const float* target, float* grad,
+                      float* squared, float* partial, float* loss,
+                      float* epoch_sum, int n);
+
 void LaunchSgd(float* param, const float* grad, int n, float lr);
 
 void LaunchAddScalar(float* acc, const float* value);

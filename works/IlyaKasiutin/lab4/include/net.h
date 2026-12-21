@@ -23,6 +23,7 @@ class Net {
   void GatherBatch(int start, int count);
   void Forward();
   void Loss();
+  void LossAccum();
   void BackwardGrads();
   void Sgd(float lr);
   void ZeroEpochSum();
@@ -46,6 +47,7 @@ class Net {
   int batch_ = 0;
   int bound_ = -1;
   int data_n_ = 0;
+  bool input_scaled_ = false;
 
   cublasHandle_t cublas_ = nullptr;
   cudnnHandle_t cudnn_ = nullptr;

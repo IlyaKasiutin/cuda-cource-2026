@@ -70,8 +70,7 @@ bool Close(float got, float ref, float atol, float rtol) {
 
 void LearnBatch(Net& net, float lr) {
   net.Forward();
-  net.Loss();
-  net.AccumulateSquares();
+  net.LossAccum();
   net.BackwardGrads();
   net.Sgd(lr);
 }

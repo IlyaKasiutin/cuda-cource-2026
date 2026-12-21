@@ -102,6 +102,40 @@ __global__ void GatherKernel(const float* data_x, const float* data_y,
   }
 }
 
+__global__ void GatherScaleKernel(const float* data_x, const float* data_y,
+                                  const int* index, float* x, float* y,
+                                  int start, int n, float scale) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) {
+    const int id = index[start + i];
+    x[i] = data_x[id] * scale;
+    y[i] = data_y[id];
+  }
+}
+
+__global__ void LossReduceKernel(const float* pred, const float* target,
+                                 float* grad, float* squared, float* loss,
+                                 float* epoch_sum, int n, float inv_n) {
+  __shared__ float buf[kThreads];
+  const int tid = threadIdx.x;
+  float sq = 0.f;
+  if (tid < n) {
+    const float diff = pred[tid] - target[tid];
+    grad[tid] = 2.f * diff * inv_n;
+    sq = diff * diff;
+    squared[tid] = sq;
+  }
+  buf[tid] = sq;
+  SumBlock(buf);
+  if (tid == 0) {
+    const float sum = buf[0];
+    *loss = sum;
+    if (epoch_sum != nullptr) {
+      *epoch_sum += sum;
+    }
+  }
+}
+
 __global__ void SgdKernel(float* param, const float* grad, int n, float lr) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) {
@@ -170,6 +204,31 @@ void LaunchGather(const float* data_x, const float* data_y, const int* index,
   GatherKernel<<<BlockCount(n), kThreads>>>(data_x, data_y, index, x, y, start,
                                             n);
   CUDA_CHECK(cudaGetLastError());
+}
+
+void LaunchGatherScale(const float* data_x, const float* data_y,
+                       const int* index, float* x, float* y, int start, int n,
+                       float scale) {
+  GatherScaleKernel<<<BlockCount(n), kThreads>>>(data_x, data_y, index, x, y,
+                                                 start, n, scale);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void LaunchLossReduce(const float* pred, const float* target, float* grad,
+                      float* squared, float* partial, float* loss,
+                      float* epoch_sum, int n) {
+  const float inv_n = 1.f / static_cast<float>(n);
+  if (n <= kThreads) {
+    LossReduceKernel<<<1, kThreads>>>(pred, target, grad, squared, loss,
+                                      epoch_sum, n, inv_n);
+    CUDA_CHECK(cudaGetLastError());
+    return;
+  }
+  LaunchLossGrad(pred, target, grad, squared, n);
+  LaunchReduceSum(squared, partial, loss, n, 1.f);
+  if (epoch_sum != nullptr) {
+    LaunchAddScalar(epoch_sum, loss);
+  }
 }
 
 void LaunchSgd(float* param, const float* grad, int n, float lr) {
