@@ -114,9 +114,10 @@ __global__ void GatherScaleKernelOptimized(const float* data_x,
   }
 }
 
-__global__ void LossReduceKernelOptimized(const float* pred, const float* target,
-                                          float* grad, float* squared,
-                                          float* loss, float* epoch_sum, int n,
+__global__ void LossReduceKernelOptimized(const float* pred,
+                                          const float* target, float* grad,
+                                          float* squared, float* loss,
+                                          float* epoch_sum, int n,
                                           float inv_n) {
   __shared__ float buf[kThreads];
   const int tid = threadIdx.x;
@@ -221,8 +222,8 @@ void LaunchLossReduceOptimized(const float* pred, const float* target,
                                float* loss, float* epoch_sum, int n) {
   const float inv_n = 1.f / static_cast<float>(n);
   if (n <= kThreads) {
-    LossReduceKernelOptimized<<<1, kThreads>>>(pred, target, grad, squared, loss,
-                                               epoch_sum, n, inv_n);
+    LossReduceKernelOptimized<<<1, kThreads>>>(pred, target, grad, squared,
+                                               loss, epoch_sum, n, inv_n);
     CUDA_CHECK(cudaGetLastError());
     return;
   }
