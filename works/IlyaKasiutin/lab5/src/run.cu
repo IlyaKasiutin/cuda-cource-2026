@@ -68,6 +68,20 @@ float EpochLr(float lr, int epoch, int epochs) {
   return lr;
 }
 
+int TrainEpochs(int n, int batch, int epochs) {
+  constexpr int kDefaultEpochs = 20;
+  constexpr int kMinUpdates = 1000;
+  if (epochs != kDefaultEpochs) {
+    return epochs;
+  }
+  const int batches = (n + batch - 1) / batch;
+  const int need = (kMinUpdates + batches - 1) / batches;
+  if (epochs < need) {
+    return need;
+  }
+  return epochs;
+}
+
 void LearnBatch(Net& net, float lr) {
   net.Forward();
   net.LossAccum();
@@ -450,13 +464,13 @@ void RunTrain(const Args& args) {
   std::iota(index.begin(), index.end(), 0);
   std::vector<unsigned char> images;
   std::vector<int> labels;
+  const int epochs = TrainEpochs(data.n, args.batch, args.epochs);
   std::cout << "examples " << data.n << " batch " << args.batch << " epochs "
-            << args.epochs << " lr " << args.lr << " seed " << args.seed
-            << '\n';
+            << epochs << " lr " << args.lr << " seed " << args.seed << '\n';
   const auto t0 = std::chrono::steady_clock::now();
-  for (int epoch = 1; epoch <= args.epochs; ++epoch) {
+  for (int epoch = 1; epoch <= epochs; ++epoch) {
     std::shuffle(index.begin(), index.end(), rng);
-    const float lr = EpochLr(args.lr, epoch, args.epochs);
+    const float lr = EpochLr(args.lr, epoch, epochs);
     net.ZeroEpochLoss();
     for (int start = 0; start < data.n; start += args.batch) {
       const int count = std::min(args.batch, data.n - start);
