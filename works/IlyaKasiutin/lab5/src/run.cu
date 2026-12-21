@@ -42,13 +42,10 @@ void GatherBatch(const CifarSet& data, const std::vector<int>& index, int start,
   images.resize(static_cast<std::size_t>(count) * Net::kPix);
   labels.resize(static_cast<std::size_t>(count));
   for (int i = 0; i < count; ++i) {
-    const int id = index[static_cast<std::size_t>(start + i)];
-    labels[static_cast<std::size_t>(i)] =
-        data.labels[static_cast<std::size_t>(id)];
-    const unsigned char* src =
-        data.images.data() + static_cast<std::size_t>(id) * Net::kPix;
-    unsigned char* dst =
-        images.data() + static_cast<std::size_t>(i) * Net::kPix;
+    const int id = index[start + i];
+    labels[i] = data.labels[id];
+    const unsigned char* src = data.images.data() + id * Net::kPix;
+    unsigned char* dst = images.data() + i * Net::kPix;
     for (int p = 0; p < Net::kPix; ++p) {
       dst[p] = src[p];
     }
@@ -197,49 +194,134 @@ bool CheckScan(std::ostream& out) {
   return ok;
 }
 
+void FillRandom(std::vector<float>& values, std::mt19937& rng, float lo,
+                float hi) {
+  std::uniform_real_distribution<float> dist(lo, hi);
+  for (float& value : values) {
+    value = dist(rng);
+  }
+}
+
 void CpuLayerNorm(const std::vector<float>& x, const std::vector<float>& gamma,
                   const std::vector<float>& beta, int rows, int cols, float eps,
-                  std::vector<float>& y) {
+                  std::vector<float>& y, std::vector<float>& xhat,
+                  std::vector<float>& inv_std) {
   y.assign(x.size(), 0.f);
+  xhat.assign(x.size(), 0.f);
+  inv_std.assign(static_cast<std::size_t>(rows), 0.f);
   for (int r = 0; r < rows; ++r) {
     float mu = 0.f;
     for (int j = 0; j < cols; ++j) {
-      mu += x[static_cast<std::size_t>(r * cols + j)];
+      mu += x[r * cols + j];
     }
     mu /= static_cast<float>(cols);
     float var = 0.f;
     for (int j = 0; j < cols; ++j) {
-      const float d = x[static_cast<std::size_t>(r * cols + j)] - mu;
+      const float d = x[r * cols + j] - mu;
       var += d * d;
     }
     var /= static_cast<float>(cols);
     const float inv = 1.f / std::sqrt(var + eps);
+    inv_std[r] = inv;
     for (int j = 0; j < cols; ++j) {
-      const float hat = (x[static_cast<std::size_t>(r * cols + j)] - mu) * inv;
-      y[static_cast<std::size_t>(r * cols + j)] =
-          gamma[static_cast<std::size_t>(j)] * hat +
-          beta[static_cast<std::size_t>(j)];
+      const float hat = (x[r * cols + j] - mu) * inv;
+      xhat[r * cols + j] = hat;
+      y[r * cols + j] = gamma[j] * hat + beta[j];
     }
   }
 }
 
-bool CheckLayerNorm(std::ostream& out) {
-  constexpr int rows = 4;
-  constexpr int cols = 8;
-  std::mt19937 rng(7);
-  std::uniform_real_distribution<float> dist(-1.f, 1.f);
-  std::vector<float> x(static_cast<std::size_t>(rows * cols));
-  std::vector<float> gamma(static_cast<std::size_t>(cols), 1.f);
-  std::vector<float> beta(static_cast<std::size_t>(cols), 0.f);
-  for (float& v : x) {
-    v = dist(rng);
+void CpuLayerNormBackward(const std::vector<float>& dy,
+                          const std::vector<float>& xhat,
+                          const std::vector<float>& inv_std,
+                          const std::vector<float>& gamma, int rows, int cols,
+                          std::vector<float>& dx, std::vector<float>& dgamma,
+                          std::vector<float>& dbeta) {
+  dx.assign(dy.size(), 0.f);
+  dgamma.assign(static_cast<std::size_t>(cols), 0.f);
+  dbeta.assign(static_cast<std::size_t>(cols), 0.f);
+  for (int r = 0; r < rows; ++r) {
+    float sum_dxhat = 0.f;
+    float sum_dxhat_xhat = 0.f;
+    for (int j = 0; j < cols; ++j) {
+      const int i = r * cols + j;
+      const float dxhat = dy[i] * gamma[j];
+      sum_dxhat += dxhat;
+      sum_dxhat_xhat += dxhat * xhat[i];
+      dgamma[j] += dy[i] * xhat[i];
+      dbeta[j] += dy[i];
+    }
+    const float mean_dxhat = sum_dxhat / static_cast<float>(cols);
+    const float mean_dxhat_xhat = sum_dxhat_xhat / static_cast<float>(cols);
+    const float inv = inv_std[r];
+    for (int j = 0; j < cols; ++j) {
+      const int i = r * cols + j;
+      const float dxhat = dy[i] * gamma[j];
+      dx[i] = inv * (dxhat - mean_dxhat - xhat[i] * mean_dxhat_xhat);
+    }
+  }
+}
+
+bool CheckLayerNormBackward(
+    std::ostream& out, const std::string& name, const std::vector<float>& dy,
+    const std::vector<float>& gamma, const std::vector<float>& ref_hat,
+    const std::vector<float>& ref_inv, const DeviceBuffer<float>& d_hat,
+    const DeviceBuffer<float>& d_inv, const DeviceBuffer<float>& d_g, int rows,
+    int cols) {
+  DeviceBuffer<float> d_dy(dy.size());
+  DeviceBuffer<float> d_dx(dy.size());
+  DeviceBuffer<float> d_dg(gamma.size());
+  DeviceBuffer<float> d_db(gamma.size());
+  CUDA_CHECK(cudaMemcpy(d_dy.data, dy.data(), dy.size() * sizeof(float),
+                        cudaMemcpyHostToDevice));
+  LaunchLayerNormBackward(d_dy.data, d_hat.data, d_inv.data, d_g.data,
+                          d_dx.data, rows, cols);
+  LaunchLayerNormParamGrad(d_dy.data, d_hat.data, d_dg.data, d_db.data, rows,
+                           cols);
+  std::vector<float> got_dx(dy.size());
+  std::vector<float> got_dg(gamma.size());
+  std::vector<float> got_db(gamma.size());
+  CUDA_CHECK(cudaMemcpy(got_dx.data(), d_dx.data, got_dx.size() * sizeof(float),
+                        cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(got_dg.data(), d_dg.data, got_dg.size() * sizeof(float),
+                        cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(got_db.data(), d_db.data, got_db.size() * sizeof(float),
+                        cudaMemcpyDeviceToHost));
+  std::vector<float> ref_dx;
+  std::vector<float> ref_dg;
+  std::vector<float> ref_db;
+  CpuLayerNormBackward(dy, ref_hat, ref_inv, gamma, rows, cols, ref_dx, ref_dg,
+                       ref_db);
+  const float dx = MaxAbs(got_dx, ref_dx);
+  const float dg = MaxAbs(got_dg, ref_dg);
+  const float db = MaxAbs(got_db, ref_db);
+  const bool ok = dx <= 1e-5f && dg <= 1e-5f && db <= 1e-5f;
+  out << "layernorm " << name << " backward dx=" << dx << " dgamma=" << dg
+      << " dbeta=" << db << (ok ? " ok\n" : " FAIL\n");
+  return ok;
+}
+
+bool CheckLayerNormCase(std::ostream& out, const std::string& name, int rows,
+                        int cols, unsigned seed, bool check_backward) {
+  std::mt19937 rng(seed);
+  std::vector<float> x(rows * cols);
+  std::vector<float> gamma(cols);
+  std::vector<float> beta(cols);
+  std::vector<float> dy(x.size());
+  FillRandom(x, rng, -1.f, 1.f);
+  if (check_backward) {
+    FillRandom(gamma, rng, 0.5f, 1.5f);
+    FillRandom(beta, rng, -0.25f, 0.25f);
+    FillRandom(dy, rng, -1.f, 1.f);
+  } else {
+    gamma.assign(cols, 1.f);
+    beta.assign(cols, 0.f);
   }
   DeviceBuffer<float> d_x(x.size());
   DeviceBuffer<float> d_g(gamma.size());
   DeviceBuffer<float> d_b(beta.size());
   DeviceBuffer<float> d_y(x.size());
-  DeviceBuffer<float> d_mean(rows);
-  DeviceBuffer<float> d_inv(rows);
+  DeviceBuffer<float> d_inv(static_cast<std::size_t>(rows));
   DeviceBuffer<float> d_hat(x.size());
   CUDA_CHECK(cudaMemcpy(d_x.data, x.data(), x.size() * sizeof(float),
                         cudaMemcpyHostToDevice));
@@ -247,34 +329,55 @@ bool CheckLayerNorm(std::ostream& out) {
                         cudaMemcpyHostToDevice));
   CUDA_CHECK(cudaMemcpy(d_b.data, beta.data(), beta.size() * sizeof(float),
                         cudaMemcpyHostToDevice));
-  LaunchLayerNorm(d_x.data, d_g.data, d_b.data, d_y.data, d_mean.data,
-                  d_inv.data, d_hat.data, rows, cols, Net::kLnEps);
+  LaunchLayerNorm(d_x.data, d_g.data, d_b.data, d_y.data, d_inv.data,
+                  d_hat.data, rows, cols, Net::kLnEps);
   std::vector<float> got(x.size());
   CUDA_CHECK(cudaMemcpy(got.data(), d_y.data, got.size() * sizeof(float),
                         cudaMemcpyDeviceToHost));
   std::vector<float> ref;
-  CpuLayerNorm(x, gamma, beta, rows, cols, Net::kLnEps, ref);
-  const float diff = MaxAbs(got, ref);
-  const bool ok = diff <= 1e-5f;
-  out << "layernorm max_abs=" << diff << (ok ? " ok\n" : " FAIL\n");
+  std::vector<float> ref_hat;
+  std::vector<float> ref_inv;
+  CpuLayerNorm(x, gamma, beta, rows, cols, Net::kLnEps, ref, ref_hat, ref_inv);
+  const float fwd = MaxAbs(got, ref);
+  bool ok = fwd <= 1e-5f;
+  out << "layernorm " << name << " forward max_abs=" << fwd
+      << (ok ? " ok\n" : " FAIL\n");
+  if (!check_backward) {
+    return ok;
+  }
+  return CheckLayerNormBackward(out, name, dy, gamma, ref_hat, ref_inv, d_hat,
+                                d_inv, d_g, rows, cols) &&
+         ok;
+}
+
+bool CheckLayerNorm(std::ostream& out) {
+  bool ok = CheckLayerNormCase(out, "4x8", 4, 8, 7, false);
+  ok = CheckLayerNormCase(out, "4x8-bwd", 4, 8, 8, true) && ok;
+  ok = CheckLayerNormCase(out, "2x512", 2, 512, 9, true) && ok;
   return ok;
 }
 
 float CpuCe(const std::vector<float>& logits, const std::vector<int>& labels,
-            int rows, int cols) {
+            int rows, int cols, std::vector<float>& dlogits) {
+  dlogits.assign(logits.size(), 0.f);
+  const float inv_n = 1.f / static_cast<float>(rows);
   float sum = 0.f;
   for (int r = 0; r < rows; ++r) {
-    float maxv = logits[static_cast<std::size_t>(r * cols)];
+    float maxv = logits[r * cols];
     for (int j = 1; j < cols; ++j) {
-      maxv = std::max(maxv, logits[static_cast<std::size_t>(r * cols + j)]);
+      maxv = std::max(maxv, logits[r * cols + j]);
     }
     float se = 0.f;
     for (int j = 0; j < cols; ++j) {
-      se += std::exp(logits[static_cast<std::size_t>(r * cols + j)] - maxv);
+      se += std::exp(logits[r * cols + j] - maxv);
     }
-    const int y = labels[static_cast<std::size_t>(r)];
-    sum +=
-        -(logits[static_cast<std::size_t>(r * cols + y)] - maxv - std::log(se));
+    const int y = labels[r];
+    sum += -(logits[r * cols + y] - maxv - std::log(se));
+    for (int j = 0; j < cols; ++j) {
+      const float prob = std::exp(logits[r * cols + j] - maxv) / se;
+      const float truth = j == y ? 1.f : 0.f;
+      dlogits[r * cols + j] = (prob - truth) * inv_n;
+    }
   }
   return sum / static_cast<float>(rows);
 }
@@ -301,10 +404,18 @@ bool CheckSoftmax(std::ostream& out) {
   float got = 0.f;
   CUDA_CHECK(
       cudaMemcpy(&got, d_sum.data, sizeof(float), cudaMemcpyDeviceToHost));
-  const float ref = CpuCe(logits, labels, rows, cols);
-  const bool ok = Close(got, ref, 1e-5f, 1e-5f);
+  std::vector<float> got_dz(logits.size());
+  CUDA_CHECK(cudaMemcpy(got_dz.data(), d_dz.data, got_dz.size() * sizeof(float),
+                        cudaMemcpyDeviceToHost));
+  std::vector<float> ref_dz;
+  const float ref = CpuCe(logits, labels, rows, cols, ref_dz);
+  const float dz = MaxAbs(got_dz, ref_dz);
+  const bool loss_ok = Close(got, ref, 1e-5f, 1e-5f);
+  const bool grad_ok = dz <= 1e-5f;
+  const bool ok = loss_ok && grad_ok;
   out << "softmax_ce ours=" << got << " ref=" << ref
-      << (ok ? " ok\n" : " FAIL\n");
+      << (loss_ok ? " ok\n" : " FAIL\n");
+  out << "softmax_dlogits max_abs=" << dz << (grad_ok ? " ok\n" : " FAIL\n");
   return ok;
 }
 
@@ -317,10 +428,9 @@ CifarSet MakeTiny(int n, unsigned seed) {
   std::uniform_int_distribution<int> pix(0, 255);
   std::uniform_int_distribution<int> cls(0, 99);
   for (int i = 0; i < n; ++i) {
-    data.labels[static_cast<std::size_t>(i)] = cls(rng);
+    data.labels[i] = cls(rng);
     for (int p = 0; p < Net::kPix; ++p) {
-      data.images[static_cast<std::size_t>(i) * Net::kPix + p] =
-          static_cast<unsigned char>(pix(rng));
+      data.images[i * Net::kPix + p] = static_cast<unsigned char>(pix(rng));
     }
   }
   return data;
@@ -351,27 +461,31 @@ bool CheckFinite(std::ostream& out) {
   net.Backward();
   std::vector<float> grads;
   net.CopyGradsTo(grads);
-  const int ids[4] = {ParamOffsetGamma(), ParamOffsetGamma() + 3,
-                      ParamOffsetF3W(), ParamOffsetC1W()};
+  const int ids[4] = {ParamOffsetGamma() + 3,
+                      ParamOffsetGamma() + Net::kGamma + 3, ParamOffsetF3W(),
+                      ParamOffsetC1W()};
   bool ok = true;
   float max_abs = 0.f;
+  float max_grad = 0.f;
   for (int id : ids) {
     std::vector<float> plus = weights;
     std::vector<float> minus = weights;
-    plus[static_cast<std::size_t>(id)] += kFdEps;
-    minus[static_cast<std::size_t>(id)] -= kFdEps;
+    plus[id] += kFdEps;
+    minus[id] -= kFdEps;
     const float lp = LossWithWeights(net, data, plus);
     const float lm = LossWithWeights(net, data, minus);
     const float numeric = (lp - lm) / (2.f * kFdEps);
-    const float analytic = grads[static_cast<std::size_t>(id)];
+    const float analytic = grads[id];
     const float diff = std::fabs(numeric - analytic);
     max_abs = std::max(max_abs, diff);
-    ok = Close(numeric, analytic, 2e-2f, 5e-2f) && ok;
+    max_grad = std::max(max_grad, std::fabs(analytic));
+    ok = Close(numeric, analytic, 2e-2f, 5e-2f) &&
+         std::fabs(analytic) > 1e-5f && ok;
     out << "finite id=" << id << " numeric=" << numeric
         << " backprop=" << analytic << " abs=" << diff << '\n';
   }
   out << "finite eps=" << kFdEps << " max_abs=" << max_abs
-      << (ok ? " ok\n" : " FAIL\n");
+      << " max_grad=" << max_grad << (ok ? " ok\n" : " FAIL\n");
   return ok;
 }
 
@@ -392,10 +506,10 @@ void WriteStepDump(const std::string& path) {
   net.CopyWeightsFrom(weights);
   net.UploadBatch(data.images.data(), data.labels.data(), data.n);
   net.Forward();
-  std::vector<float> input(static_cast<std::size_t>(2 * Net::kPix));
-  std::vector<float> fc1(static_cast<std::size_t>(2 * Net::kHidden1));
-  std::vector<float> ln(static_cast<std::size_t>(2 * Net::kHidden1));
-  std::vector<float> logits(static_cast<std::size_t>(2 * Net::kClasses));
+  std::vector<float> input(2 * Net::kPix);
+  std::vector<float> fc1(2 * Net::kHidden1);
+  std::vector<float> ln(2 * Net::kHidden1);
+  std::vector<float> logits(2 * Net::kClasses);
   net.DownloadInput(input.data());
   net.DownloadFc1(fc1.data());
   net.DownloadLn(ln.data());
@@ -421,6 +535,90 @@ void WriteStepDump(const std::string& path) {
   WriteBin(out, logits);
   out.write(reinterpret_cast<const char*>(&loss), sizeof(float));
   WriteBin(out, grads);
+}
+
+float EventMs(cudaEvent_t start, cudaEvent_t stop) {
+  CUDA_CHECK(cudaEventSynchronize(stop));
+  float ms = 0.f;
+  CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
+  return ms;
+}
+
+struct PhaseMs {
+  float gather = 0.f;
+  float h2d = 0.f;
+  float forward = 0.f;
+  float loss = 0.f;
+  float backward = 0.f;
+  float update = 0.f;
+};
+
+PhaseMs OnePhase(Net& net, const CifarSet& data, const std::vector<int>& index,
+                 int batch, cudaEvent_t* ev) {
+  std::vector<unsigned char> images;
+  std::vector<int> labels;
+  const auto g0 = std::chrono::steady_clock::now();
+  GatherBatch(data, index, 0, batch, images, labels);
+  const auto g1 = std::chrono::steady_clock::now();
+  CUDA_CHECK(cudaEventRecord(ev[0]));
+  net.UploadBatch(images.data(), labels.data(), batch);
+  CUDA_CHECK(cudaEventRecord(ev[1]));
+  net.Forward();
+  CUDA_CHECK(cudaEventRecord(ev[2]));
+  net.LossAccum();
+  CUDA_CHECK(cudaEventRecord(ev[3]));
+  net.Backward();
+  CUDA_CHECK(cudaEventRecord(ev[4]));
+  net.Sgd(0.01f);
+  CUDA_CHECK(cudaEventRecord(ev[5]));
+  PhaseMs phase;
+  phase.gather = std::chrono::duration<float, std::milli>(g1 - g0).count();
+  phase.h2d = EventMs(ev[0], ev[1]);
+  phase.forward = EventMs(ev[1], ev[2]);
+  phase.loss = EventMs(ev[2], ev[3]);
+  phase.backward = EventMs(ev[3], ev[4]);
+  phase.update = EventMs(ev[4], ev[5]);
+  return phase;
+}
+
+float MedianField(std::vector<PhaseMs> samples, float PhaseMs::*field) {
+  std::sort(samples.begin(), samples.end(),
+            [field](const PhaseMs& left, const PhaseMs& right) {
+              return left.*field < right.*field;
+            });
+  const std::size_t n = samples.size();
+  if (n % 2 == 1) {
+    return samples[n / 2].*field;
+  }
+  return 0.5f * (samples[n / 2 - 1].*field + samples[n / 2].*field);
+}
+
+PhaseMs MedianPhase(const std::vector<PhaseMs>& samples) {
+  PhaseMs out;
+  out.gather = MedianField(samples, &PhaseMs::gather);
+  out.h2d = MedianField(samples, &PhaseMs::h2d);
+  out.forward = MedianField(samples, &PhaseMs::forward);
+  out.loss = MedianField(samples, &PhaseMs::loss);
+  out.backward = MedianField(samples, &PhaseMs::backward);
+  out.update = MedianField(samples, &PhaseMs::update);
+  return out;
+}
+
+PhaseMs MeasurePhase(Net& net, const CifarSet& data, int batch, int repeats) {
+  std::vector<int> index(static_cast<std::size_t>(data.n));
+  std::iota(index.begin(), index.end(), 0);
+  cudaEvent_t ev[6];
+  for (cudaEvent_t& event : ev) {
+    CUDA_CHECK(cudaEventCreate(&event));
+  }
+  std::vector<PhaseMs> samples(static_cast<std::size_t>(repeats));
+  for (PhaseMs& sample : samples) {
+    sample = OnePhase(net, data, index, batch, ev);
+  }
+  for (cudaEvent_t event : ev) {
+    CUDA_CHECK(cudaEventDestroy(event));
+  }
+  return MedianPhase(samples);
 }
 
 float TimeStep(Net& net, const CifarSet& data, int batch, bool naive,
@@ -504,11 +702,14 @@ void RunEval(const Args& args) {
   std::iota(index.begin(), index.end(), 0);
   std::vector<unsigned char> images;
   std::vector<int> labels;
+  float loss_sum = 0.f;
   for (int start = 0; start < data.n; start += batch) {
     const int count = std::min(batch, data.n - start);
     GatherBatch(data, index, start, count, images, labels);
     net.UploadBatch(images.data(), labels.data(), count);
     net.Forward();
+    net.Loss();
+    loss_sum += net.ReadLoss() * static_cast<float>(count);
     net.DownloadPred(pred.data() + start);
   }
   WritePreds(args.output, pred);
@@ -526,7 +727,9 @@ void RunEval(const Args& args) {
   const int errors = CompactFromMask(d_mask.data, d_idx.data, data.n);
   const float acc =
       1.f - static_cast<float>(errors) / static_cast<float>(data.n);
-  std::cout << "accuracy " << acc << " errors " << errors << '\n';
+  const float loss = loss_sum / static_cast<float>(data.n);
+  std::cout << "accuracy " << acc << " errors " << errors << " loss " << loss
+            << '\n';
 }
 
 void RunCheck(const Args& args) {
@@ -563,6 +766,7 @@ void RunBench(const Args& args) {
   CUDA_CHECK(cudaDeviceSynchronize());
   const float reuse = TimeStep(net, data, 64, false, args.repeats);
   const float naive = TimeStep(net, data, 64, true, args.repeats);
+  const PhaseMs phase = MeasurePhase(net, data, 64, args.repeats);
   std::vector<int> mask(10000, 0);
   FillMask(mask, 2, 5);
   DeviceBuffer<int> d_mask(mask.size());
@@ -584,6 +788,10 @@ void RunBench(const Args& args) {
   report << std::setprecision(6);
   report << "reuse_ms " << reuse << '\n';
   report << "naive_ms " << naive << '\n';
+  report << "phase batch=64 gather_ms=" << phase.gather
+         << " h2d_ms=" << phase.h2d << " forward_ms=" << phase.forward
+         << " loss_ms=" << phase.loss << " backward_ms=" << phase.backward
+         << " update_ms=" << phase.update << '\n';
   report << "scan_ms " << scan_ms << " errors " << errors << '\n';
   const std::string text = report.str();
   WriteText(args.output, text);

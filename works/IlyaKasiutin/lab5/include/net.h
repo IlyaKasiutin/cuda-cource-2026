@@ -107,7 +107,7 @@ class Net {
   cudnnTensorDescriptor_t x_desc_ = nullptr;
   cudnnTensorDescriptor_t c_desc_[5] = {};
   cudnnTensorDescriptor_t p_desc_[3] = {};
-  cudnnTensorDescriptor_t fc_desc_[3] = {};
+  cudnnTensorDescriptor_t fc_desc_[2] = {};
 
   DeviceBuffer<unsigned char> d_u8_;
   DeviceBuffer<float> d_x_;
@@ -132,7 +132,6 @@ class Net {
   DeviceBuffer<float> d_fc2_y_;
   DeviceBuffer<float> d_logits_;
   DeviceBuffer<int> d_pred_;
-  DeviceBuffer<float> d_mean_;
   DeviceBuffer<float> d_inv_;
   DeviceBuffer<float> d_xhat_;
   DeviceBuffer<float> d_losses_;

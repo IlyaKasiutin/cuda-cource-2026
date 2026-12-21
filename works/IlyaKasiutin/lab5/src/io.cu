@@ -1,5 +1,4 @@
 #include <cmath>
-#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -23,8 +22,8 @@ std::ifstream OpenBinary(const std::string& path) {
   return in;
 }
 
-void CheckLabels(int coarse, int fine) {
-  if (coarse < 0 || coarse > 19 || fine < 0 || fine > 99) {
+void CheckLabels(unsigned char coarse, unsigned char fine) {
+  if (coarse > 19 || fine > 99) {
     Fail(2, "метка вне диапазона");
   }
 }
@@ -72,9 +71,8 @@ CifarSet ReadCifar(const std::string& path) {
       Fail(2, "не удалось прочитать входной файл: " + path);
     }
     CheckLabels(rec[0], rec[1]);
-    data.labels[static_cast<std::size_t>(i)] = rec[1];
-    unsigned char* dst =
-        data.images.data() + static_cast<std::size_t>(i) * Net::kPix;
+    data.labels[i] = rec[1];
+    unsigned char* dst = data.images.data() + i * Net::kPix;
     for (int p = 0; p < Net::kPix; ++p) {
       dst[p] = rec[2 + p];
     }
@@ -171,8 +169,7 @@ void ComputeNorm(const CifarSet& data, float mean[3], float stdev[3]) {
   const int plane = Net::kImg * Net::kImg;
   const double count = static_cast<double>(data.n) * plane;
   for (int i = 0; i < data.n; ++i) {
-    const unsigned char* img =
-        data.images.data() + static_cast<std::size_t>(i) * Net::kPix;
+    const unsigned char* img = data.images.data() + i * Net::kPix;
     for (int c = 0; c < 3; ++c) {
       for (int p = 0; p < plane; ++p) {
         const double v = img[c * plane + p] / 255.0;

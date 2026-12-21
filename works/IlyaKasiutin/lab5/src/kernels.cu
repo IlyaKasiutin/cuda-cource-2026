@@ -100,9 +100,8 @@ __global__ void PackNormKernel(const unsigned char* images, float* out, int n,
 }
 
 __global__ void LayerNormKernel(const float* x, const float* gamma,
-                                const float* beta, float* y, float* mean,
-                                float* inv_std, float* xhat, int cols,
-                                float eps) {
+                                const float* beta, float* y, float* inv_std,
+                                float* xhat, int cols, float eps) {
   __shared__ float buf[kThreads];
   const int row = blockIdx.x;
   const int tid = threadIdx.x;
@@ -125,7 +124,6 @@ __global__ void LayerNormKernel(const float* x, const float* gamma,
   const float inv = rsqrtf(buf[0] / static_cast<float>(cols) + eps);
   __syncthreads();
   if (tid == 0) {
-    mean[row] = mu;
     inv_std[row] = inv;
   }
   for (int j = tid; j < cols; j += kThreads) {
@@ -215,9 +213,6 @@ __global__ void SoftmaxCeKernel(const float* logits, const int* labels,
   if (tid == 0) {
     losses[row] = -(zr[label] - maxv - logf(sum_exp));
   }
-  if (dlogits == nullptr) {
-    return;
-  }
   for (int j = tid; j < cols; j += kThreads) {
     const float prob = expf(zr[j] - maxv) / sum_exp;
     const float truth = j == label ? 1.f : 0.f;
@@ -265,9 +260,7 @@ __global__ void ScanBlockKernel(const int* in, int* out, int* block_sums,
     __syncthreads();
   }
   if (t == 0) {
-    if (block_sums != nullptr) {
-      block_sums[blockIdx.x] = s[kScanItems - 1];
-    }
+    block_sums[blockIdx.x] = s[kScanItems - 1];
     s[kScanItems - 1] = 0;
   }
   __syncthreads();
@@ -388,10 +381,10 @@ void LaunchPackNorm(const unsigned char* images, float* out, int n,
 }
 
 void LaunchLayerNorm(const float* x, const float* gamma, const float* beta,
-                     float* y, float* mean, float* inv_std, float* xhat,
-                     int rows, int cols, float eps) {
-  LayerNormKernel<<<rows, kThreads>>>(x, gamma, beta, y, mean, inv_std, xhat,
-                                      cols, eps);
+                     float* y, float* inv_std, float* xhat, int rows, int cols,
+                     float eps) {
+  LayerNormKernel<<<rows, kThreads>>>(x, gamma, beta, y, inv_std, xhat, cols,
+                                      eps);
   CUDA_CHECK(cudaGetLastError());
 }
 

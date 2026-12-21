@@ -1,6 +1,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <string>
@@ -62,37 +63,36 @@ float ParseFloat(const std::string& text) {
   return value;
 }
 
-std::string NeedValue(int argc, char** argv, int& index,
-                      const std::string& arg) {
+std::string NeedValue(int argc, char** argv, int& index, const char* arg) {
   if (index + 1 >= argc) {
-    Fail(2, "нет значения для " + arg);
+    Fail(2, std::string("нет значения для ") + arg);
   }
   return std::string(argv[++index]);
 }
 
 void ApplyFlag(Args& args, int argc, char** argv, int& index, bool& has_input,
                bool& has_output) {
-  const std::string arg = argv[index];
-  if (arg == "--input") {
+  const char* arg = argv[index];
+  if (std::strcmp(arg, "--input") == 0) {
     args.input = NeedValue(argc, argv, index, arg);
     has_input = true;
-  } else if (arg == "--output") {
+  } else if (std::strcmp(arg, "--output") == 0) {
     args.output = NeedValue(argc, argv, index, arg);
     has_output = true;
-  } else if (arg == "--mode") {
+  } else if (std::strcmp(arg, "--mode") == 0) {
     args.mode = NeedValue(argc, argv, index, arg);
-  } else if (arg == "--seed") {
+  } else if (std::strcmp(arg, "--seed") == 0) {
     args.seed = ParseInt(NeedValue(argc, argv, index, arg));
-  } else if (arg == "--lr") {
+  } else if (std::strcmp(arg, "--lr") == 0) {
     args.lr = ParseFloat(NeedValue(argc, argv, index, arg));
-  } else if (arg == "--batch") {
+  } else if (std::strcmp(arg, "--batch") == 0) {
     args.batch = ParseInt(NeedValue(argc, argv, index, arg));
-  } else if (arg == "--epochs") {
+  } else if (std::strcmp(arg, "--epochs") == 0) {
     args.epochs = ParseInt(NeedValue(argc, argv, index, arg));
-  } else if (arg == "--repeats") {
+  } else if (std::strcmp(arg, "--repeats") == 0) {
     args.repeats = ParseInt(NeedValue(argc, argv, index, arg));
   } else {
-    Fail(2, "неизвестный аргумент: " + arg);
+    Fail(2, std::string("неизвестный аргумент: ") + arg);
   }
 }
 

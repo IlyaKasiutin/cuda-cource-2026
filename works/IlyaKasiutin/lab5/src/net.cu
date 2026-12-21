@@ -77,7 +77,7 @@ void FillNormal(std::vector<float>& weights, int offset, int count, float std,
                 std::mt19937& rng) {
   std::normal_distribution<float> dist(0.f, std);
   for (int i = 0; i < count; ++i) {
-    weights[static_cast<std::size_t>(offset + i)] = dist(rng);
+    weights[offset + i] = dist(rng);
   }
 }
 
@@ -159,15 +159,19 @@ void Net::CreateDescriptors() {
   }
   for (int i = 0; i < 3; ++i) {
     CUDNN_CHECK(cudnnCreateTensorDescriptor(&p_desc_[i]));
+  }
+  for (int i = 0; i < 2; ++i) {
     CUDNN_CHECK(cudnnCreateTensorDescriptor(&fc_desc_[i]));
   }
 }
 
 void Net::DestroyDescriptors() {
-  for (int i = 0; i < 3; ++i) {
+  for (int i = 0; i < 2; ++i) {
     if (fc_desc_[i] != nullptr) {
       CUDNN_CHECK(cudnnDestroyTensorDescriptor(fc_desc_[i]));
     }
+  }
+  for (int i = 0; i < 3; ++i) {
     if (p_desc_[i] != nullptr) {
       CUDNN_CHECK(cudnnDestroyTensorDescriptor(p_desc_[i]));
     }
@@ -216,7 +220,6 @@ void Net::AllocWorkspace() {
   d_fc2_y_.Reset(n * kHidden2);
   d_logits_.Reset(n * kClasses);
   d_pred_.Reset(n);
-  d_mean_.Reset(n);
   d_inv_.Reset(n);
   d_xhat_.Reset(n * kHidden1);
   d_losses_.Reset(n);
@@ -232,7 +235,6 @@ void Net::FreeWorkspace() {
   d_losses_.Free();
   d_xhat_.Free();
   d_inv_.Free();
-  d_mean_.Free();
   d_pred_.Free();
   d_logits_.Free();
   d_fc2_y_.Free();
@@ -308,7 +310,6 @@ void Net::BindBatch(int n) {
   }
   SetTensor(fc_desc_[0], n, kHidden1, 1, 1);
   SetTensor(fc_desc_[1], n, kHidden2, 1, 1);
-  SetTensor(fc_desc_[2], n, kClasses, 1, 1);
   bound_ = n;
 }
 
@@ -332,11 +333,9 @@ void Net::UploadBatch(const unsigned char* images, const int* labels, int n) {
   CUDA_CHECK(cudaMemcpy(d_u8_.data, images, static_cast<std::size_t>(n) * kPix,
                         cudaMemcpyHostToDevice));
   LaunchPackNorm(d_u8_.data, d_x_.data, n, d_norm_mean_.data, d_norm_std_.data);
-  if (labels != nullptr) {
-    CUDA_CHECK(cudaMemcpy(d_y_.data, labels,
-                          static_cast<std::size_t>(n) * sizeof(int),
-                          cudaMemcpyHostToDevice));
-  }
+  CUDA_CHECK(cudaMemcpy(d_y_.data, labels,
+                        static_cast<std::size_t>(n) * sizeof(int),
+                        cudaMemcpyHostToDevice));
 }
 
 cudnnTensorDescriptor_t Net::ConvInDesc(int layer) const {
@@ -393,8 +392,8 @@ void Net::Forward() {
   PoolForward(2, d_r5_.data, d_p5_.data);
   LinearForward(d_p5_.data, d_fc1_.data, kOffF1W, kOffF1B, kFc1, kHidden1);
   LaunchLayerNorm(d_fc1_.data, d_params_.data + kOffGamma,
-                  d_params_.data + kOffBeta, d_ln_.data, d_mean_.data,
-                  d_inv_.data, d_xhat_.data, batch_, kHidden1, kLnEps);
+                  d_params_.data + kOffBeta, d_ln_.data, d_inv_.data,
+                  d_xhat_.data, batch_, kHidden1, kLnEps);
   const float alpha = 1.f;
   const float beta = 0.f;
   CUDNN_CHECK(cudnnActivationForward(cudnn_, act_, &alpha, fc_desc_[0],
@@ -583,6 +582,6 @@ void InitWeights(std::vector<float>& weights, unsigned seed) {
   FillNormal(weights, kOffF2W, Net::kF2W, std::sqrt(2.f / 512.f), rng);
   FillNormal(weights, kOffF3W, Net::kF3W, std::sqrt(2.f / 256.f), rng);
   for (int i = 0; i < Net::kGamma; ++i) {
-    weights[static_cast<std::size_t>(kOffGamma + i)] = 1.f;
+    weights[kOffGamma + i] = 1.f;
   }
 }

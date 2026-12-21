@@ -15,8 +15,8 @@ void LaunchPackNorm(const unsigned char* images, float* out, int n,
                     const float* mean, const float* stdev);
 
 void LaunchLayerNorm(const float* x, const float* gamma, const float* beta,
-                     float* y, float* mean, float* inv_std, float* xhat,
-                     int rows, int cols, float eps);
+                     float* y, float* inv_std, float* xhat, int rows, int cols,
+                     float eps);
 
 void LaunchLayerNormBackward(const float* dy, const float* xhat,
                              const float* inv_std, const float* gamma,
